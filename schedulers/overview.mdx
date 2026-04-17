@@ -1,0 +1,198 @@
+---
+title: "Schedulers: controlling threading in Reactor"
+description: "Learn how Reactor Schedulers manage thread execution, and how publishOn and subscribeOn let you switch execution context in a reactive chain."
+---
+
+Reactor is concurrency-agnostic by design: assembling a `Flux` or `Mono` does not by itself start any threads or pin execution to a particular pool. Instead, the `Scheduler` abstraction gives you explicit, composable control over _where_ each part of your pipeline executes. Understanding schedulers — and the two operators that use them, `publishOn` and `subscribeOn` — is the key to writing reactive code that is both correct and performant.
+
+## What is a Scheduler?
+
+A `Scheduler` provides an asynchronous boundary to Reactor operators. It is conceptually similar to a `java.util.concurrent.ExecutorService`, but the abstraction goes further: it can act as a clock (enabling time-based operators like `Flux.interval`), support virtual time in tests, and be replaced globally via a `Factory`.
+
+By default, every operator in a chain continues executing on whichever thread the previous operator used. If no `publishOn` or `subscribeOn` is present, the thread that calls `subscribe()` runs the entire chain from source to terminal subscriber.
+
+## Built-in schedulers
+
+The `Schedulers` class provides four shared, cached scheduler instances suited for common use cases.
+
+<CardGroup cols={2}>
+  <Card title="Schedulers.immediate()" icon="bolt-lightning">
+    Executes submitted tasks directly on the calling thread — a no-op or "null object" scheduler. Use it when an API requires a `Scheduler` argument but you do not want to change threads.
+  </Card>
+  <Card title="Schedulers.single()" icon="circle-dot">
+    A single, reusable thread shared by all callers. Optimised for low-latency, one-off executions. Detects and rejects blocking Reactor API calls. Use `Schedulers.newSingle(name)` for a per-call dedicated thread.
+  </Card>
+  <Card title="Schedulers.parallel()" icon="microchip">
+    A fixed pool of `N` single-threaded workers, where `N` defaults to the number of available CPU cores (`Runtime.getRuntime().availableProcessors()`). Suited for CPU-bound, non-blocking work. Detects and rejects blocking calls.
+  </Card>
+  <Card title="Schedulers.boundedElastic()" icon="server">
+    A dynamically sized thread pool capped at `10 × CPU cores` threads and `100 000` queued tasks per thread. The right choice for I/O-bound work and wrapping blocking legacy calls. Idle threads are evicted after 60 seconds.
+  </Card>
+</CardGroup>
+
+<Warning>
+  `Schedulers.single()` and `Schedulers.parallel()` **reject blocking Reactor APIs** (`block()`, `blockFirst()`, `blockLast()`, `toIterable()`, `toStream()`). Calling them inside one of these schedulers throws an `IllegalStateException`. Always use `Schedulers.boundedElastic()` — or a custom scheduler — when you need to bridge blocking code.
+</Warning>
+
+### Default pool sizes
+
+The parallel pool size and elastic caps can be overridden at JVM startup via system properties:
+
+| Property | Default | Description |
+|---|---|---|
+| `reactor.schedulers.defaultPoolSize` | `availableProcessors()` | Thread count for `parallel()` |
+| `reactor.schedulers.defaultBoundedElasticSize` | `10 × availableProcessors()` | Max threads for `boundedElastic()` |
+| `reactor.schedulers.defaultBoundedElasticQueueSize` | `100000` | Max queued tasks per thread |
+
+## publishOn vs subscribeOn
+
+Reactor provides two operators for switching the execution context of a reactive chain. They look similar but have meaningfully different semantics.
+
+### publishOn — affects downstream operators
+
+`publishOn` intercepts signals as they flow _downstream_ and replays them on a thread from the given scheduler. Every operator placed **after** `publishOn` in the chain runs on that scheduler's thread. Operators before it are unaffected.
+
+```java
+Scheduler s = Schedulers.newParallel("parallel-scheduler", 4); // (1)
+
+Flux<String> flux = Flux
+    .range(1, 2)
+    .map(i -> 10 + i)          // runs on subscribing thread   (2)
+    .publishOn(s)              // switches execution context   (3)
+    .map(i -> "value " + i);   // runs on parallel-scheduler  (4)
+
+new Thread(() -> flux.subscribe(System.out::println)).start(); // (5)
+```
+
+1. A parallel scheduler with 4 threads.
+2. This `map` still runs on the anonymous thread created in step 5.
+3. `publishOn` switches the execution context for everything downstream.
+4. This `map` and the `subscribe` callback run on a thread from `s`.
+5. The subscribing thread kicks off the chain.
+
+### subscribeOn — affects the subscribe-time upstream
+
+`subscribeOn` shifts the thread on which the **subscription** travels back up to the source. Because subscription propagates from bottom to top, `subscribeOn` affects the entire chain regardless of where you place it — with one important exception: a `publishOn` encountered downstream still overrides the context for everything after it.
+
+```java
+Scheduler s = Schedulers.newParallel("parallel-scheduler", 4); // (1)
+
+Flux<String> flux = Flux
+    .range(1, 2)
+    .map(i -> 10 + i)         // runs on parallel-scheduler   (2)
+    .subscribeOn(s)           // lifts subscription to s      (3)
+    .map(i -> "value " + i);  // also runs on parallel-scheduler (4)
+
+new Thread(() -> flux.subscribe(System.out::println)).start(); // (5)
+```
+
+1. A parallel scheduler with 4 threads.
+2. Because `subscribeOn` moves the subscription signal, this `map` runs on a thread from `s`.
+3. `subscribeOn` shifts the whole sequence right from subscription time, regardless of its position in the chain.
+4. The second `map` also runs on the same scheduler thread.
+5. The anonymous thread initiates the subscribe call, but `subscribeOn` immediately moves it.
+
+<Note>
+  Only the **closest** `subscribeOn` call in the downstream direction takes effect. Using multiple `subscribeOn` calls introduces unnecessary thread switches without additional benefit.
+</Note>
+
+### Key differences at a glance
+
+<Steps>
+  <Step title="publishOn affects downstream">
+    Operators placed after `publishOn` execute on the target scheduler. Operators before it are unaffected. Position in the chain matters.
+  </Step>
+  <Step title="subscribeOn affects the source">
+    The entire upstream (from the source to any downstream `publishOn`) executes on the target scheduler. Position in the chain does not matter.
+  </Step>
+  <Step title="They compose">
+    You can use both in the same chain: `subscribeOn` sets the source thread, and one or more `publishOn` calls switch context mid-chain.
+  </Step>
+</Steps>
+
+## Creating custom schedulers
+
+### Wrapping an existing ExecutorService
+
+If your application already manages its own thread pool, wrap it in a `Scheduler` using `Schedulers.fromExecutorService`:
+
+```java
+ExecutorService myPool = Executors.newFixedThreadPool(8);
+
+// Prefer the two-argument form so the scheduler has a meaningful name in metrics
+Scheduler custom = Schedulers.fromExecutorService(myPool, "my-pool");
+
+Flux.range(1, 100)
+    .publishOn(custom)
+    .map(i -> heavyComputation(i))
+    .subscribe(System.out::println);
+```
+
+<Tip>
+  Use `Schedulers.fromExecutorService(ExecutorService, String)` instead of the single-argument overload. The name is surfaced in Micrometer metrics and thread dumps, making it much easier to diagnose issues.
+</Tip>
+
+### Creating new named instances
+
+Use the `newXxx` factory methods when you need a dedicated scheduler instance that is not shared globally:
+
+```java
+// A parallel scheduler with a custom name and thread count
+Scheduler myParallel = Schedulers.newParallel("my-parallel", 8);
+
+// A bounded-elastic scheduler with explicit caps
+Scheduler myElastic = Schedulers.newBoundedElastic(
+    20,       // threadCap: max threads
+    10_000,   // queuedTaskCap: max queued tasks per thread
+    "my-elastic"
+);
+
+// Always dispose custom schedulers when you are done with them
+myParallel.dispose();
+myElastic.dispose();
+```
+
+Unlike the shared instances returned by `Schedulers.parallel()` and `Schedulers.boundedElastic()`, instances created with `newXxx` methods are owned by the caller and must be disposed explicitly.
+
+## Java 21 Virtual Threads
+
+Since Reactor 3.6.0, `Schedulers.boundedElastic()` can run tasks on Java virtual threads. Enable this by setting the system property at startup:
+
+```
+-Dreactor.schedulers.defaultBoundedElasticOnVirtualThreads=true
+```
+
+When this flag is set and the JVM is Java 21 or later, the shared `boundedElastic()` scheduler uses a thread-per-task implementation where every task gets a new virtual thread. The thread cap (`DEFAULT_BOUNDED_ELASTIC_SIZE`) still applies as a concurrency limit.
+
+```java
+// Programmatic check for the current default
+boolean usingVirtualThreads = Schedulers.DEFAULT_BOUNDED_ELASTIC_ON_VIRTUAL_THREADS;
+```
+
+<Info>
+  The virtual-thread implementation does not maintain an idle pool — a new virtual thread is created for each task. You may want to increase `reactor.schedulers.defaultBoundedElasticSize` beyond the default (`10 × CPU cores`) to allow more concurrent virtual threads.
+</Info>
+
+## Replacing the global scheduler factory
+
+For cross-cutting concerns such as instrumentation, Reactor lets you swap the factory that produces all shared schedulers:
+
+```java
+// Install a custom factory at application startup
+Schedulers.setFactory(new Schedulers.Factory() {
+    @Override
+    public Scheduler newParallel(int parallelism, ThreadFactory threadFactory) {
+        // wrap or replace the default implementation
+        return new MyInstrumentedParallelScheduler(parallelism, threadFactory);
+    }
+});
+
+// Capture and later restore the previous factory (useful in tests)
+Schedulers.Snapshot snapshot = Schedulers.setFactoryWithSnapshot(myFactory);
+// ... run tests ...
+Schedulers.resetFrom(snapshot);
+```
+
+<Warning>
+  `Schedulers.setFactory(Factory)` shuts down all currently cached shared schedulers (single, parallel, boundedElastic). Call it **once at application startup**, never during normal operation.
+</Warning>

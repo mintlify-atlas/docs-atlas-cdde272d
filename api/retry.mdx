@@ -1,0 +1,297 @@
+---
+title: "Retry, RetryBackoffSpec, and RetrySpec API reference"
+description: "API reference for Retry strategies: backoff() and fixedDelay() builders, RetryBackoffSpec configuration, RetrySpec, and the RetrySignal callback interface."
+---
+
+`Retry` is the base abstraction for plugging retry strategies into `Flux#retryWhen(Retry)` and `Mono#retryWhen(Retry)`. Instead of describing *how many* times to retry, it describes *when* to retry by controlling a companion publisher: each error emitted by the source is translated into a `RetrySignal` on this companion, and the downstream decision — whether to re-subscribe, delay, or terminate — is determined by whatever the companion publisher emits in response. The static factory methods on `Retry` provide ready-made, configurable strategies via the `RetrySpec` and `RetryBackoffSpec` fluent builders. Both are immutable and copy-on-write, so a configured instance can be safely shared as a template.
+
+---
+
+## `Retry` factory methods
+
+### `Retry.indefinitely()`
+
+```java
+public static RetrySpec indefinitely()
+```
+
+Returns a `RetrySpec` that retries immediately and indefinitely on any error. Equivalent to `Flux.retry()` but in `retryWhen` form.
+
+### `Retry.max(long max)`
+
+```java
+public static RetrySpec max(long max)
+```
+
+Returns a `RetrySpec` allowing up to `max` retry attempts. When the limit is reached, a `retryExhausted` exception wrapping the last error is propagated downstream.
+
+### `Retry.maxInARow(long maxInARow)`
+
+```java
+public static RetrySpec maxInARow(long maxInARow)
+```
+
+Returns a `RetrySpec` that counts only *consecutive* errors. A successful `onNext` signal between errors resets the counter. Equivalent to `Retry.max(maxInARow).transientErrors(true)`.
+
+### `Retry.fixedDelay(long maxAttempts, Duration fixedDelay)`
+
+```java
+public static RetryBackoffSpec fixedDelay(long maxAttempts, Duration fixedDelay)
+```
+
+Returns a `RetryBackoffSpec` with equal minimum and maximum backoff (no exponential growth, no jitter). Retries up to `maxAttempts` times, each after the same `fixedDelay`.
+
+### `Retry.backoff(long maxAttempts, Duration minBackoff)`
+
+```java
+public static RetryBackoffSpec backoff(long maxAttempts, Duration minBackoff)
+```
+
+Returns a `RetryBackoffSpec` preconfigured for exponential backoff with 50% jitter. `minBackoff` is the starting delay for the first retry; subsequent delays grow exponentially (multiplier 2) up to `Duration.ofMillis(Long.MAX_VALUE)` by default.
+
+```java
+// Retry up to 5 times with exponential backoff starting at 100ms
+Retry retrySpec = Retry.backoff(5, Duration.ofMillis(100));
+
+flux.retryWhen(retrySpec).subscribe();
+```
+
+---
+
+## `RetryBackoffSpec` fluent builder
+
+`RetryBackoffSpec` is returned by `Retry.backoff(...)` and `Retry.fixedDelay(...)`. Every method returns a new copy of the spec (copy-on-write).
+
+### `maxBackoff(Duration maxBackoff)`
+
+```java
+public RetryBackoffSpec maxBackoff(Duration maxBackoff)
+```
+
+Caps the exponential backoff at `maxBackoff`. Without this, the delay would grow without a practical upper bound.
+
+```java
+Retry retry = Retry.backoff(10, Duration.ofMillis(100))
+    .maxBackoff(Duration.ofSeconds(30));
+```
+
+### `jitter(double jitterFactor)`
+
+```java
+public RetryBackoffSpec jitter(double jitterFactor)
+```
+
+Applies random jitter to each computed backoff delay. `jitterFactor` must be between `0.0` (no jitter) and `1.0` (up to 100% of the delay added or subtracted). The default is `0.5`.
+
+```java
+Retry retry = Retry.backoff(5, Duration.ofMillis(200))
+    .jitter(0.75); // up to 75% randomness
+```
+
+### `filter(Predicate<? super Throwable> errorFilter)`
+
+```java
+public RetryBackoffSpec filter(Predicate<? super Throwable> errorFilter)
+```
+
+Restricts retries to errors that match the predicate. Errors that do not match are propagated downstream immediately without retrying.
+
+```java
+Retry retry = Retry.backoff(3, Duration.ofMillis(100))
+    .filter(e -> e instanceof IOException);
+```
+
+### `modifyErrorFilter(Function<Predicate<Throwable>, Predicate<? super Throwable>> predicateAdjuster)`
+
+```java
+public RetryBackoffSpec modifyErrorFilter(
+    Function<Predicate<Throwable>, Predicate<? super Throwable>> predicateAdjuster)
+```
+
+Composes a new predicate on top of the currently set filter. Useful for adding conditions to a shared template without losing the existing filter.
+
+```java
+RetryBackoffSpec base = Retry.backoff(3, Duration.ofMillis(100))
+    .filter(e -> e instanceof IOException);
+
+RetryBackoffSpec stricter = base.modifyErrorFilter(
+    old -> old.and(e -> e.getMessage() != null));
+```
+
+### `doBeforeRetry(Consumer<RetrySignal> doBeforeRetry)`
+
+```java
+public RetryBackoffSpec doBeforeRetry(Consumer<RetrySignal> doBeforeRetry)
+```
+
+Registers a synchronous side effect to run **before** the backoff delay is applied (i.e., before the retry trigger is emitted to the companion publisher). Should not block.
+
+```java
+Retry retry = Retry.backoff(3, Duration.ofMillis(100))
+    .doBeforeRetry(signal ->
+        log.warn("Retrying attempt {}", signal.totalRetries()));
+```
+
+### `doAfterRetry(Consumer<RetrySignal> doAfterRetry)`
+
+```java
+public RetryBackoffSpec doAfterRetry(Consumer<RetrySignal> doAfterRetry)
+```
+
+Registers a synchronous side effect to run **after** the retry trigger has been emitted. Should not block.
+
+```java
+Retry retry = Retry.backoff(3, Duration.ofMillis(100))
+    .doAfterRetry(signal ->
+        metrics.incrementCounter("retry.attempts"));
+```
+
+### `onRetryExhaustedThrow(BiFunction<RetryBackoffSpec, RetrySignal, Throwable> retryExhaustedGenerator)`
+
+```java
+public RetryBackoffSpec onRetryExhaustedThrow(
+    BiFunction<RetryBackoffSpec, RetrySignal, Throwable> retryExhaustedGenerator)
+```
+
+Replaces the default "retries exhausted" exception generator. By default, a `retryExhausted` exception wrapping the last failure is thrown. This method lets you customize the exception type or message.
+
+```java
+Retry retry = Retry.backoff(3, Duration.ofMillis(100))
+    .onRetryExhaustedThrow((spec, signal) ->
+        new MyServiceUnavailableException("Gave up after " + signal.totalRetries(), signal.failure()));
+```
+
+### `withRetryContext(ContextView retryContext)`
+
+```java
+public RetryBackoffSpec withRetryContext(ContextView retryContext)
+```
+
+Associates a `ContextView` with the retry strategy. The context is accessible inside retry callbacks via `RetrySignal#retryContextView()`, useful for passing request-scoped state (e.g., a circuit-breaker state holder) into retry hooks.
+
+```java
+ContextView ctx = Context.of("requestId", "req-001");
+
+Retry retry = Retry.backoff(3, Duration.ofMillis(100))
+    .withRetryContext(ctx)
+    .doBeforeRetry(signal -> {
+        String id = signal.retryContextView().get("requestId");
+        log.info("[{}] Retrying", id);
+    });
+```
+
+### Other `RetryBackoffSpec` builder methods
+
+| Method | Description |
+|---|---|
+| `RetryBackoffSpec maxAttempts(long maxAttempts)` | Changes the maximum retry attempt count. |
+| `RetryBackoffSpec minBackoff(Duration minBackoff)` | Changes the minimum (starting) backoff delay. Switches to exponential strategy if not already. |
+| `RetryBackoffSpec multiplier(double multiplier)` | Changes the exponential growth multiplier. Default is `2`. Must be greater than `1.0`. |
+| `RetryBackoffSpec transientErrors(boolean isTransientErrors)` | When `true`, uses `totalRetriesInARow()` instead of `totalRetries()` as the attempt counter. |
+| `RetryBackoffSpec scheduler(Scheduler scheduler)` | Sets the `Scheduler` on which backoff delays are executed. Default is `Schedulers.parallel()`. |
+
+---
+
+## `RetrySpec` fluent builder
+
+`RetrySpec` is returned by `Retry.max(...)`, `Retry.maxInARow(...)`, and `Retry.indefinitely()`. It provides count-based retry without backoff delays.
+
+### `filter(Predicate<? super Throwable> errorFilter)`
+
+```java
+public RetrySpec filter(Predicate<? super Throwable> errorFilter)
+```
+
+Same semantics as `RetryBackoffSpec#filter`: only retries on matching errors.
+
+### `modifyErrorFilter(Function<Predicate<Throwable>, Predicate<? super Throwable>> predicateAdjuster)`
+
+```java
+public RetrySpec modifyErrorFilter(
+    Function<Predicate<Throwable>, Predicate<? super Throwable>> predicateAdjuster)
+```
+
+Composes an additional condition onto the existing filter.
+
+### Other `RetrySpec` builder methods
+
+| Method | Description |
+|---|---|
+| `RetrySpec maxAttempts(long maxAttempts)` | Changes the maximum retry attempt count. |
+| `RetrySpec transientErrors(boolean isTransientErrors)` | When `true`, resets the counter after each successful `onNext`. |
+| `RetrySpec doBeforeRetry(Consumer<RetrySignal> doBeforeRetry)` | Side effect before each retry. |
+| `RetrySpec doAfterRetry(Consumer<RetrySignal> doAfterRetry)` | Side effect after each retry trigger. |
+| `RetrySpec doBeforeRetryAsync(Function<RetrySignal, Mono<Void>>)` | Asynchronous delay inserted before each retry. |
+| `RetrySpec doAfterRetryAsync(Function<RetrySignal, Mono<Void>>)` | Asynchronous delay inserted after each retry trigger. |
+| `RetrySpec withRetryContext(ContextView retryContext)` | Associates a `ContextView` with the spec. |
+| `RetrySpec onRetryExhaustedThrow(BiFunction<RetrySpec, RetrySignal, Throwable>)` | Customizes the exhausted exception. |
+
+---
+
+## `Retry.RetrySignal` interface
+
+`RetrySignal` is passed to `doBeforeRetry`, `doAfterRetry`, and `onRetryExhaustedThrow` callbacks. It provides a snapshot of the retry state at the time of the signal.
+
+| Method | Description |
+|---|---|
+| `long totalRetries()` | Total number of retries since the source was first subscribed to. |
+| `long totalRetriesInARow()` | Retries since the last `onNext`, or since the start if there has been none. Equivalent to `totalRetries()` for sources without `onNext`. |
+| `Throwable failure()` | The `Throwable` that caused the current `onError` and triggered this retry signal. |
+| `default ContextView retryContextView()` | Read-only view of the user-provided context attached via `withRetryContext(...)`. Returns `Context.empty()` if none was set. |
+| `default RetrySignal copy()` | Returns an immutable snapshot of this signal, safe to store and use after the callback returns. |
+
+```java
+Retry retry = Retry.backoff(5, Duration.ofMillis(50))
+    .doBeforeRetry(signal -> {
+        long attempt    = signal.totalRetries();
+        Throwable cause = signal.failure();
+        log.warn("Attempt #{}: {}", attempt + 1, cause.getMessage());
+    });
+```
+
+---
+
+## Using `retryWhen`
+
+Pass any `Retry` instance to `flux.retryWhen(retry)` or `mono.retryWhen(retry)`.
+
+```java
+// Flux example
+Flux<String> withRetry = externalService.streamData()
+    .retryWhen(
+        Retry.backoff(3, Duration.ofMillis(100))
+             .maxBackoff(Duration.ofSeconds(5))
+             .jitter(0.5)
+             .filter(e -> e instanceof TransientException)
+             .doBeforeRetry(s -> log.warn("Retry #{}", s.totalRetries()))
+    );
+
+// Mono example
+Mono<User> userMono = userRepository.findById(id)
+    .retryWhen(Retry.max(2).filter(e -> e instanceof TimeoutException));
+```
+
+<Warning>
+When retrying a `Flux` that has produced some `onNext` signals before failing, the entire source is re-subscribed from the start. Ensure the source is idempotent or use `transientErrors(true)` where appropriate.
+</Warning>
+
+---
+
+## Composing retry templates
+
+Because all specs are immutable, you can define a base template and derive variants:
+
+```java
+// Shared base template
+RetryBackoffSpec base = Retry.backoff(5, Duration.ofMillis(100))
+    .maxBackoff(Duration.ofSeconds(10))
+    .jitter(0.5);
+
+// Variant for I/O errors only
+RetryBackoffSpec ioRetry = base
+    .filter(e -> e instanceof IOException);
+
+// Variant with additional logging
+RetryBackoffSpec verboseRetry = base
+    .doBeforeRetry(s -> log.info("Retrying: {}", s.failure().getMessage()));
+```

@@ -1,0 +1,473 @@
+---
+title: "Flux API reference: the multi-value reactive publisher"
+description: "API reference for reactor.core.publisher.Flux: static factories, transformation, filtering, combining, error handling, threading, and subscription operators."
+---
+
+`Flux<T>` is a Reactive Streams `Publisher` that emits zero to N elements and then terminates — either with an `onComplete` signal (successful completion) or an `onError` signal (failure). It is the primary building block for multi-value reactive pipelines in Project Reactor. `Flux` operators are composable and lazy: nothing executes until a `Subscriber` subscribes to the sequence. All operators return a new `Flux` instance, preserving immutability.
+
+<Info>
+If the sequence is known to emit at most one element, prefer `Mono<T>` instead. `Flux` and `Mono` are interoperable — use `Flux.from(mono)` or `mono.flux()` to convert between them.
+</Info>
+
+## Static factories
+
+Static factory methods are the entry point for creating `Flux` instances. They are all `public static` methods on the `Flux` class.
+
+### Basic value factories
+
+```java
+// Single element
+public static <T> Flux<T> just(T data)
+
+// Multiple elements (vararg)
+@SafeVarargs
+public static <T> Flux<T> just(T... data)
+
+// From an existing array
+public static <T> Flux<T> fromArray(T[] array)
+
+// From any Iterable (List, Set, etc.)
+public static <T> Flux<T> fromIterable(Iterable<? extends T> it)
+
+// From a Java Stream (closed automatically after use)
+public static <T> Flux<T> fromStream(Stream<? extends T> s)
+public static <T> Flux<T> fromStream(Supplier<Stream<? extends T>> streamSupplier)
+
+// Integer range [start, start + count)
+public static Flux<Integer> range(int start, int count)
+
+// Completes immediately without emitting
+public static <T> Flux<T> empty()
+
+// Never completes or emits (useful for testing)
+public static <T> Flux<T> never()
+
+// Immediately emits an error
+public static <T> Flux<T> error(Throwable error)
+public static <T> Flux<T> error(Supplier<? extends Throwable> errorSupplier)
+```
+
+### Deferred and programmatic factories
+
+```java
+// Defers source creation until each subscription
+public static <T> Flux<T> defer(Supplier<? extends Publisher<T>> supplier)
+public static <T> Flux<T> deferContextual(Function<ContextView, ? extends Publisher<T>> contextualPublisherFactory)
+
+// Programmatic push/pull source (multi-threaded safe)
+public static <T> Flux<T> create(Consumer<? super FluxSink<T>> emitter)
+public static <T> Flux<T> create(Consumer<? super FluxSink<T>> emitter, OverflowStrategy backpressure)
+
+// Single-threaded programmatic source
+public static <T> Flux<T> push(Consumer<? super FluxSink<T>> emitter)
+public static <T> Flux<T> push(Consumer<? super FluxSink<T>> emitter, OverflowStrategy backpressure)
+
+// Synchronous, stateful generator (one signal per request)
+public static <T> Flux<T> generate(Consumer<SynchronousSink<T>> generator)
+public static <T, S> Flux<T> generate(Callable<S> stateSupplier, BiFunction<S, SynchronousSink<T>, S> generator)
+public static <T, S> Flux<T> generate(Callable<S> stateSupplier, BiFunction<S, SynchronousSink<T>, S> generator, Consumer<? super S> stateConsumer)
+
+// Wrap any Reactive Streams Publisher as a Flux
+public static <T> Flux<T> from(Publisher<? extends T> source)
+```
+
+### Timing factories
+
+```java
+// Emits incrementing Long values at a fixed interval (0, 1, 2, ...)
+public static Flux<Long> interval(Duration period)
+public static Flux<Long> interval(Duration delay, Duration period)
+public static Flux<Long> interval(Duration period, Scheduler timer)
+public static Flux<Long> interval(Duration delay, Duration period, Scheduler timer)
+```
+
+<Tip>
+`Flux.interval()` runs on `Schedulers.parallel()` by default. Provide a custom `Scheduler` when you need to control which thread pool backs the timer.
+</Tip>
+
+### Combining factories
+
+```java
+// Merge: eager subscription, interleaved output
+@SafeVarargs
+public static <I> Flux<I> merge(Publisher<? extends I>... sources)
+public static <T> Flux<T> merge(Publisher<? extends Publisher<? extends T>> source)
+public static <I> Flux<I> merge(Iterable<? extends Publisher<? extends I>> sources)
+
+// Concat: sequential subscription, ordered output
+@SafeVarargs
+public static <T> Flux<T> concat(Publisher<? extends T>... sources)
+public static <T> Flux<T> concat(Iterable<? extends Publisher<? extends T>> sources)
+public static <T> Flux<T> concat(Publisher<? extends Publisher<? extends T>> sources)
+
+// Zip: combines one element from each source into a tuple or custom type
+public static <T1, T2> Flux<Tuple2<T1, T2>> zip(Publisher<? extends T1> source1, Publisher<? extends T2> source2)
+public static <T1, T2, O> Flux<O> zip(Publisher<? extends T1> source1, Publisher<? extends T2> source2, BiFunction<? super T1, ? super T2, ? extends O> combinator)
+public static <T1, T2, T3> Flux<Tuple3<T1, T2, T3>> zip(Publisher<? extends T1> source1, Publisher<? extends T2> source2, Publisher<? extends T3> source3)
+public static <O> Flux<O> zip(Iterable<? extends Publisher<?>> sources, Function<? super Object[], ? extends O> combinator)
+@SafeVarargs
+public static <I, O> Flux<O> zip(Function<? super Object[], ? extends O> combinator, Publisher<? extends I>... sources)
+
+// CombineLatest: combines the most recently emitted value from each source
+@SafeVarargs
+public static <T, V> Flux<V> combineLatest(Function<Object[], V> combinator, Publisher<? extends T>... sources)
+public static <T1, T2, V> Flux<V> combineLatest(Publisher<? extends T1> source1, Publisher<? extends T2> source2, BiFunction<? super T1, ? super T2, ? extends V> combinator)
+public static <T, V> Flux<V> combineLatest(Iterable<? extends Publisher<? extends T>> sources, Function<Object[], V> combinator)
+```
+
+<Note>
+`merge` subscribes to all sources eagerly and interleaves output as elements arrive. `concat` subscribes sequentially — the next source only starts when the current one completes. Choose based on whether ordering or throughput matters more.
+</Note>
+
+---
+
+## Subscription
+
+These methods trigger execution of the reactive pipeline by subscribing to the `Flux`.
+
+```java
+// Fire-and-forget (logs unhandled errors)
+public final Disposable subscribe()
+
+// With callbacks
+public final Disposable subscribe(Consumer<? super T> consumer)
+public final Disposable subscribe(@Nullable Consumer<? super T> consumer, Consumer<? super Throwable> errorConsumer)
+public final Disposable subscribe(
+    @Nullable Consumer<? super T> consumer,
+    @Nullable Consumer<? super Throwable> errorConsumer,
+    @Nullable Runnable completeConsumer)
+public final Disposable subscribe(
+    @Nullable Consumer<? super T> consumer,
+    @Nullable Consumer<? super Throwable> errorConsumer,
+    @Nullable Runnable completeConsumer,
+    @Nullable Consumer<? super Subscription> subscriptionConsumer)
+```
+
+### Blocking operators (testing / bridging)
+
+<Warning>
+Blocking operators (`blockFirst`, `blockLast`, `toIterable`, `toStream`) must not be called from within a reactor thread (such as inside another operator). They are intended for bridging reactive code with imperative code at the boundary of the application.
+</Warning>
+
+```java
+// Block until the first element arrives (or completion), returns null on empty
+public final @Nullable T blockFirst()
+public final @Nullable T blockFirst(Duration timeout)
+
+// Block until the last element arrives (or completion), returns null on empty
+public final @Nullable T blockLast()
+public final @Nullable T blockLast(Duration timeout)
+
+// Consume the Flux as a blocking Iterable
+public final Iterable<T> toIterable()
+public final Iterable<T> toIterable(int batchSize)
+
+// Consume the Flux as a blocking Java Stream
+public final Stream<T> toStream()
+public final Stream<T> toStream(int batchSize)
+```
+
+**Example — bridging to imperative code:**
+
+```java
+List<String> names = Flux.just("Alice", "Bob", "Carol")
+    .filter(s -> s.startsWith("A"))
+    .map(String::toLowerCase)
+    .collectList()
+    .block(); // ["alice"]
+```
+
+---
+
+## Transformation
+
+Operators that transform elements or the structure of the sequence.
+
+```java
+// Synchronous 1-to-1 element transformation
+public final <V> Flux<V> map(Function<? super T, ? extends V> mapper)
+
+// Asynchronous 1-to-many (subscribes to each inner Publisher, merges output)
+public final <R> Flux<R> flatMap(Function<? super T, ? extends Publisher<? extends R>> mapper)
+public final <V> Flux<V> flatMap(Function<? super T, ? extends Publisher<? extends V>> mapper, int concurrency)
+public final <V> Flux<V> flatMap(Function<? super T, ? extends Publisher<? extends V>> mapper, int concurrency, int prefetch)
+
+// Sequential flatMap (preserves order, like concat)
+public final <R> Flux<R> flatMapSequential(Function<? super T, ? extends Publisher<? extends R>> mapper)
+
+// Asynchronous 1-to-many, sequential subscription (ordered)
+public final <V> Flux<V> concatMap(Function<? super T, ? extends Publisher<? extends V>> mapper)
+public final <V> Flux<V> concatMap(Function<? super T, ? extends Publisher<? extends V>> mapper, int prefetch)
+
+// Collect all elements into a Mono<List<T>>
+public final Mono<List<T>> collectList()
+
+// Collect with a custom Java Collector
+public final <R, A> Mono<R> collect(Collector<? super T, A, ? extends R> collector)
+
+// Reduce to a single value
+public final Mono<T> reduce(BiFunction<T, T, T> aggregator)
+public final <A> Mono<A> reduce(A initial, BiFunction<A, ? super T, A> accumulator)
+
+// Scan (running reduce, emitting intermediate results)
+public final <A> Flux<A> scan(A initial, BiFunction<A, ? super T, A> accumulator)
+```
+
+**Example — flatMap for async transformation:**
+
+```java
+Flux<String> userNames = Flux.just(1, 2, 3)
+    .flatMap(id -> fetchUserById(id)) // returns Mono<String>
+    .map(String::toUpperCase);
+```
+
+---
+
+## Filtering
+
+Operators that select or drop elements from the sequence.
+
+```java
+// Keep elements matching a predicate
+public final Flux<T> filter(Predicate<? super T> p)
+
+// Async predicate (returns Publisher<Boolean>)
+public final Flux<T> filterWhen(Function<? super T, ? extends Publisher<Boolean>> asyncPredicate)
+
+// Take only the first N elements
+public final Flux<T> take(long n)
+public final Flux<T> take(long n, boolean limitRequest)
+public final Flux<T> take(Duration timespan)
+
+// Take last N elements
+public final Flux<T> takeLast(int n)
+
+// Take while / until a condition
+public final Flux<T> takeWhile(Predicate<? super T> continuePredicate)
+public final Flux<T> takeUntil(Predicate<? super T> predicate)
+
+// Skip first N elements
+public final Flux<T> skip(long skipped)
+public final Flux<T> skip(Duration timespan)
+
+// Remove consecutive duplicates
+public final Flux<T> distinctUntilChanged()
+public final <V> Flux<T> distinctUntilChanged(Function<? super T, ? extends V> keySelector)
+
+// Keep only distinct elements (uses a HashSet)
+public final Flux<T> distinct()
+```
+
+---
+
+## Combining
+
+Operators that combine this `Flux` with other publishers.
+
+```java
+// Append another publisher after this one completes
+public final Flux<T> concatWith(Publisher<? extends T> other)
+
+// Append fixed values after this one completes
+@SafeVarargs
+public final Flux<T> concatWithValues(T... values)
+
+// Prepend another publisher before this one
+public final Flux<T> startWith(Publisher<? extends T> publisher)
+@SafeVarargs
+public final Flux<T> startWith(T... values)
+
+// Merge with another publisher (interleaved)
+public final Flux<T> mergeWith(Publisher<? extends T> other)
+
+// Zip with another publisher element-by-element
+public final <T2> Flux<Tuple2<T, T2>> zipWith(Publisher<? extends T2> source2)
+public final <T2, V> Flux<V> zipWith(Publisher<? extends T2> source2, BiFunction<? super T, ? super T2, ? extends V> combinator)
+
+// Group elements by a key
+public final <K> Flux<GroupedFlux<K, T>> groupBy(Function<? super T, ? extends K> keyMapper)
+public final <K, V> Flux<GroupedFlux<K, V>> groupBy(Function<? super T, ? extends K> keyMapper, Function<? super T, ? extends V> valueMapper)
+
+// Buffer elements into lists
+public final Flux<List<T>> buffer(int maxSize)
+public final Flux<List<T>> buffer(int maxSize, int skip)
+public final Flux<List<T>> buffer(Duration bufferingTimespan)
+public final Flux<List<T>> bufferTimeout(int maxSize, Duration maxTime)
+
+// Window into Flux<Flux<T>> sub-sequences
+public final Flux<Flux<T>> window(int maxSize)
+public final Flux<Flux<T>> window(int maxSize, int skip)
+public final Flux<Flux<T>> window(Duration windowingTimespan)
+```
+
+**Example — groupBy:**
+
+```java
+Flux.range(1, 10)
+    .groupBy(n -> n % 2 == 0 ? "even" : "odd")
+    .flatMap(group -> group.collectList()
+        .map(list -> group.key() + ": " + list))
+    .subscribe(System.out::println);
+```
+
+---
+
+## Error handling
+
+Operators that intercept, transform, or recover from errors.
+
+```java
+// Provide a fallback Publisher on error
+public final Flux<T> onErrorResume(Function<? super Throwable, ? extends Publisher<? extends T>> fallback)
+public final <E extends Throwable> Flux<T> onErrorResume(Class<E> type, Function<? super E, ? extends Publisher<? extends T>> fallback)
+public final Flux<T> onErrorResume(Predicate<? super Throwable> predicate, Function<? super Throwable, ? extends Publisher<? extends T>> fallback)
+
+// Emit a fallback value on error (then complete)
+public final Flux<T> onErrorReturn(T fallbackValue)
+public final <E extends Throwable> Flux<T> onErrorReturn(Class<E> type, T fallbackValue)
+public final Flux<T> onErrorReturn(Predicate<? super Throwable> predicate, T fallbackValue)
+
+// Transform the error
+public final Flux<T> onErrorMap(Function<? super Throwable, ? extends Throwable> mapper)
+
+// Retry indefinitely or up to N times
+public final Flux<T> retry()
+public final Flux<T> retry(long numRetries)
+
+// Retry with advanced strategy (backoff, jitter, etc.)
+public final Flux<T> retryWhen(Retry retrySpec)
+```
+
+**Example — error recovery with fallback:**
+
+```java
+Flux.just("a", "b", "c")
+    .concatWith(Flux.error(new RuntimeException("boom")))
+    .onErrorResume(e -> Flux.just("fallback"))
+    .subscribe(System.out::println);
+// a, b, c, fallback
+```
+
+**Example — exponential backoff retry:**
+
+```java
+import reactor.util.retry.Retry;
+import java.time.Duration;
+
+flux.retryWhen(Retry.backoff(3, Duration.ofMillis(100)));
+```
+
+---
+
+## Timing
+
+Operators that add time-based behavior to the sequence.
+
+```java
+// Delay all elements by a fixed Duration
+public final Flux<T> delayElements(Duration delay)
+public final Flux<T> delayElements(Duration delay, Scheduler timer)
+
+// Delay the subscription
+public final Flux<T> delaySubscription(Duration delay)
+
+// Limit time each element waits; error if exceeded
+public final Flux<T> timeout(Duration timeout)
+public final Flux<T> timeout(Duration timeout, Publisher<? extends T> fallback)
+public final Flux<T> timeout(Duration timeout, Scheduler timer)
+
+// Sample: emit the latest element in each time window
+public final Flux<T> sample(Duration timespan)
+
+// Throttle: emit an element then ignore others for the duration
+public final Flux<T> throttleFirst(Duration period, Scheduler timer)
+```
+
+---
+
+## Threading and scheduling
+
+Operators that control on which thread the pipeline stages execute.
+
+```java
+// Switch operator execution to a different Scheduler (downstream)
+public final Flux<T> publishOn(Scheduler scheduler)
+public final Flux<T> publishOn(Scheduler scheduler, int prefetch)
+public final Flux<T> publishOn(Scheduler scheduler, boolean delayError, int prefetch)
+
+// Switch subscription (upstream request) to a different Scheduler
+public final Flux<T> subscribeOn(Scheduler scheduler)
+public final Flux<T> subscribeOn(Scheduler scheduler, boolean requestOnSeparateThread)
+
+// Convert to a ParallelFlux for parallel rail processing
+public final ParallelFlux<T> parallel()
+public final ParallelFlux<T> parallel(int parallelism)
+public final ParallelFlux<T> parallel(int parallelism, int prefetch)
+```
+
+**Example — run operators on the bounded elastic thread pool:**
+
+```java
+Flux.fromIterable(heavyWorkItems)
+    .publishOn(Schedulers.boundedElastic())
+    .map(item -> performHeavyWork(item))
+    .subscribeOn(Schedulers.single())
+    .subscribe(result -> log.info("Result: {}", result));
+```
+
+---
+
+## Utilities
+
+Operators for debugging, observability, and pipeline introspection.
+
+```java
+// Insert a named checkpoint in the assembly trace (for error debugging)
+public final Flux<T> checkpoint()
+public final Flux<T> checkpoint(String description)
+public final Flux<T> checkpoint(@Nullable String description, boolean forceStackTrace)
+
+// Assign a name to this Flux for metrics and tracing
+public final Flux<T> name(String name)
+
+// Enable Micrometer metrics (requires micrometer-core on classpath)
+public final Flux<T> metrics()
+
+// Log all signals at INFO level using java.util.logging / SLF4J
+public final Flux<T> log()
+public final Flux<T> log(@Nullable String category)
+public final Flux<T> log(@Nullable String category, Level level, SignalType... options)
+
+// Attach key/value tags for metrics and tracing
+public final Flux<T> tag(String key, String value)
+
+// Side-effect hooks
+public final Flux<T> doOnNext(Consumer<? super T> onNext)
+public final Flux<T> doOnError(Consumer<? super Throwable> onError)
+public final Flux<T> doOnComplete(Runnable onComplete)
+public final Flux<T> doOnSubscribe(Consumer<? super Subscription> onSubscribe)
+public final Flux<T> doOnCancel(Runnable onCancel)
+public final Flux<T> doFinally(Consumer<SignalType> onFinally)
+
+// Multicast as a hot ConnectableFlux
+public final ConnectableFlux<T> publish()
+public final ConnectableFlux<T> replay()
+public final ConnectableFlux<T> replay(int history)
+public final ConnectableFlux<T> replay(Duration ttl)
+
+// Cache the entire sequence (re-emitted to each new subscriber)
+public final Flux<T> cache()
+public final Flux<T> cache(int history)
+public final Flux<T> cache(Duration ttl)
+```
+
+**Example — name and checkpoint for debugging:**
+
+```java
+Flux.range(1, 5)
+    .name("my-flux")
+    .checkpoint("after-range")
+    .map(i -> i * 2)
+    .checkpoint("after-map")
+    .subscribe();
+```

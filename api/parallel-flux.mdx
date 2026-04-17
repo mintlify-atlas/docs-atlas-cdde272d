@@ -1,0 +1,252 @@
+---
+title: "ParallelFlux API reference: parallel rail processing"
+description: "API reference for ParallelFlux: split a Flux into parallel rails via parallel(), assign schedulers with runOn(), and merge back with sequential() or ordered()."
+---
+
+`ParallelFlux<T>` distributes the elements of an upstream `Flux` across multiple concurrent "rails" (sub-sequences), where each rail runs independently. This enables CPU-parallel processing of embarrassingly parallel workloads without manually managing threads. A `ParallelFlux` is not itself a standard Reactive Streams `Publisher` — it wraps N subscribers — so it must be converted back to a sequential `Flux` (via `sequential()`, `ordered()`, or `groups()`) before subscribing with a single downstream.
+
+<Info>
+`ParallelFlux` is most effective when work per element is CPU-bound and independently parallelisable. For I/O-bound work, `Flux.flatMap()` with `Schedulers.boundedElastic()` is usually a better fit.
+</Info>
+
+## Creation
+
+The typical entry point is `Flux.parallel()`, which converts a `Flux` into a `ParallelFlux`.
+
+```java
+// On Flux — creates a ParallelFlux with default parallelism (CPU count)
+public final ParallelFlux<T> parallel()
+
+// Explicit parallelism (number of rails)
+public final ParallelFlux<T> parallel(int parallelism)
+
+// Explicit parallelism and prefetch from source per rail
+public final ParallelFlux<T> parallel(int parallelism, int prefetch)
+```
+
+You can also create a `ParallelFlux` directly via the static `ParallelFlux.from()` factory methods:
+
+```java
+// From a single Publisher (parallelism = CPU core count)
+public static <T> ParallelFlux<T> from(Publisher<? extends T> source)
+
+// From a single Publisher with explicit parallelism
+public static <T> ParallelFlux<T> from(Publisher<? extends T> source, int parallelism)
+
+// With explicit parallelism, prefetch, and a custom queue supplier
+public static <T> ParallelFlux<T> from(
+    Publisher<? extends T> source,
+    int parallelism,
+    int prefetch,
+    Supplier<Queue<T>> queueSupplier)
+
+// Wrap multiple Publishers as pre-split rails
+@SafeVarargs
+public static <T> ParallelFlux<T> from(Publisher<T>... publishers)
+```
+
+### Assigning schedulers with `runOn`
+
+After creating a `ParallelFlux`, call `runOn()` to specify which `Scheduler` each rail observes its values on. Without `runOn()`, rails run on the same thread that drives the upstream.
+
+```java
+// Run each rail on a worker from the given Scheduler
+public final ParallelFlux<T> runOn(Scheduler scheduler)
+
+// Run each rail on a worker with a specific prefetch per rail
+public final ParallelFlux<T> runOn(Scheduler scheduler, int prefetch)
+```
+
+**Example — parallel map across all CPU cores:**
+
+```java
+Flux.range(1, 1_000)
+    .parallel()
+    .runOn(Schedulers.parallel())
+    .map(i -> compute(i))     // runs concurrently on N rails
+    .sequential()             // merge back to a single Flux
+    .subscribe(System.out::println);
+```
+
+<Tip>
+`Schedulers.parallel()` uses a fixed thread pool sized to the number of CPU cores. For blocking work, use `Schedulers.boundedElastic()` instead, but prefer `Flux.flatMap()` for that pattern.
+</Tip>
+
+---
+
+## Operators on rails
+
+Each operator listed here applies independently to every rail. The same function may be called from multiple threads concurrently.
+
+### Transformation
+
+```java
+// Transform each element on each rail
+public final <U> ParallelFlux<U> map(Function<? super T, ? extends U> mapper)
+
+// Async 1-to-many expansion on each rail (merged, not ordered)
+public final <R> ParallelFlux<R> flatMap(Function<? super T, ? extends Publisher<? extends R>> mapper)
+public final <R> ParallelFlux<R> flatMap(Function<? super T, ? extends Publisher<? extends R>> mapper, boolean delayError)
+public final <R> ParallelFlux<R> flatMap(Function<? super T, ? extends Publisher<? extends R>> mapper, boolean delayError, int maxConcurrency)
+public final <R> ParallelFlux<R> flatMap(
+    Function<? super T, ? extends Publisher<? extends R>> mapper,
+    boolean delayError,
+    int maxConcurrency,
+    int prefetch)
+
+// Sequential 1-to-many expansion on each rail (preserves per-rail order)
+public final <R> ParallelFlux<R> concatMap(Function<? super T, ? extends Publisher<? extends R>> mapper)
+public final <R> ParallelFlux<R> concatMap(Function<? super T, ? extends Publisher<? extends R>> mapper, int prefetch)
+public final <R> ParallelFlux<R> concatMapDelayError(Function<? super T, ? extends Publisher<? extends R>> mapper)
+```
+
+### Filtering
+
+```java
+// Keep elements matching the predicate on each rail
+public final ParallelFlux<T> filter(Predicate<? super T> predicate)
+```
+
+### Reduction
+
+```java
+// Reduce all values across all rails to a single value
+public final Mono<T> reduce(BiFunction<T, T, T> reducer)
+
+// Reduce each rail independently to a typed accumulator, yielding a ParallelFlux<R>
+public final <R> ParallelFlux<R> reduce(
+    Supplier<R> initialSupplier,
+    BiFunction<R, ? super T, R> reducer)
+
+// Collect each rail into a container
+public final <C> ParallelFlux<C> collect(
+    Supplier<? extends C> collectionSupplier,
+    BiConsumer<? super C, ? super T> collector)
+
+// Sort each rail and collect into a sorted List<T> Mono
+public final Mono<List<T>> collectSortedList(Comparator<? super T> comparator)
+public final Mono<List<T>> collectSortedList(Comparator<? super T> comparator, int capacityHint)
+```
+
+### Side-effect hooks
+
+```java
+public final ParallelFlux<T> doOnNext(Consumer<? super T> onNext)
+public final ParallelFlux<T> doOnError(Consumer<? super Throwable> onError)
+public final ParallelFlux<T> doOnComplete(Runnable onComplete)
+public final ParallelFlux<T> doOnSubscribe(Consumer<? super Subscription> onSubscribe)
+public final ParallelFlux<T> doOnRequest(LongConsumer onRequest)
+public final ParallelFlux<T> doOnCancel(Runnable onCancel)
+public final ParallelFlux<T> doOnTerminate(Runnable onTerminate)
+public final ParallelFlux<T> doAfterTerminate(Runnable afterTerminate)
+public final ParallelFlux<T> doOnEach(Consumer<? super Signal<T>> signalConsumer)
+```
+
+---
+
+## Merging back to sequential
+
+After parallel processing, convert back to a single `Flux` or `Mono` for downstream consumption.
+
+```java
+// Merge rails back to a Flux in round-robin / arrival order (unordered)
+public final Flux<T> sequential()
+public final Flux<T> sequential(int prefetch)
+
+// Merge rails in sorted order using a Comparator (requires finite rails)
+public final Flux<T> ordered(Comparator<? super T> comparator)
+public final Flux<T> ordered(Comparator<? super T> comparator, int prefetch)
+
+// Sort all rails and merge into a fully sorted Flux (requires finite rails)
+public final Flux<T> sorted(Comparator<? super T> comparator)
+public final Flux<T> sorted(Comparator<? super T> comparator, int capacityHint)
+
+// Expose each rail as a GroupedFlux keyed by rail index (0-based)
+public final Flux<GroupedFlux<Integer, T>> groups()
+
+// Signal completion of all rails as a Mono<Void> (ignores elements)
+public final Mono<Void> then()
+```
+
+<Note>
+`ordered()` picks the smallest available element across all rails on each demand cycle. It does not wait for all elements to be available simultaneously — it only requires at least one element per rail to make a comparison. Use `sorted()` only when the entire rail content must be sorted first (requires all elements to be in memory).
+</Note>
+
+**Example — parallel processing with ordered merge:**
+
+```java
+Flux.range(1, 100)
+    .parallel(4)
+    .runOn(Schedulers.parallel())
+    .map(i -> process(i))
+    .ordered(Comparator.naturalOrder())  // back to sorted Flux<Integer>
+    .subscribe(System.out::println);
+```
+
+**Example — reduce across rails:**
+
+```java
+Mono<Integer> sum = Flux.range(1, 1_000_000)
+    .parallel()
+    .runOn(Schedulers.parallel())
+    .reduce(Integer::sum);   // first reduces per-rail, then combines
+```
+
+---
+
+## Introspection
+
+```java
+// Number of parallel rails in this ParallelFlux
+public abstract int parallelism()
+
+// Apply a custom transformation to the ParallelFlux
+public final <U> U as(Function<? super ParallelFlux<T>, U> converter)
+
+// Compose operators on the ParallelFlux (assembly-time transformation)
+public final <U> ParallelFlux<U> transform(Function<? super ParallelFlux<T>, ParallelFlux<U>> composer)
+```
+
+---
+
+## Utilities
+
+```java
+// Insert assembly checkpoint for improved error tracebacks
+public final ParallelFlux<T> checkpoint()
+public final ParallelFlux<T> checkpoint(String description)
+public final ParallelFlux<T> checkpoint(@Nullable String description, boolean forceStackTrace)
+
+// Assign a name to this sequence
+public final ParallelFlux<T> name(String name)
+
+// Attach a key/value tag
+public final ParallelFlux<T> tag(String key, String value)
+
+// Log all signals on all rails
+public final ParallelFlux<T> log()
+public final ParallelFlux<T> log(@Nullable String category)
+public final ParallelFlux<T> log(@Nullable String category, Level level, SignalType... options)
+```
+
+---
+
+## Subscribing to a ParallelFlux
+
+```java
+// Subscribe with lambda callbacks (one subscriber created per rail)
+public final Disposable subscribe()
+public final Disposable subscribe(Consumer<? super T> onNext)
+public final Disposable subscribe(@Nullable Consumer<? super T> onNext, Consumer<? super Throwable> onError)
+public final Disposable subscribe(
+    @Nullable Consumer<? super T> onNext,
+    @Nullable Consumer<? super Throwable> onError,
+    @Nullable Runnable onComplete)
+
+// Subscribe with an array of CoreSubscribers (one per rail)
+public abstract void subscribe(CoreSubscriber<? super T>[] subscribers)
+```
+
+<Warning>
+When subscribing with lambda callbacks, the same `onNext` / `onError` / `onComplete` lambda is called from multiple rails concurrently. The lambdas must be thread-safe and ideally stateless.
+</Warning>

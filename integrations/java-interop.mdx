@@ -1,0 +1,161 @@
+---
+title: "Java interoperability: Flow, CompletableFuture, and streams"
+description: "Adapt Java 9 Flow publishers, CompletableFuture, Java Streams, and Iterables into Reactor Flux and Mono pipelines, and convert back when needed."
+---
+
+Reactor is built on the [Reactive Streams](https://www.reactive-streams.org/) specification and integrates naturally with the Java standard library. You can wrap `CompletableFuture`, `Stream`, `Iterable`, and `Callable` values directly into a `Mono` or `Flux`, and Reactor provides bidirectional adapters for the `java.util.concurrent.Flow` interfaces introduced in Java 9. Because every `Flux` and `Mono` is a fully compliant Reactive Streams `Publisher`, any other RS-compatible library — RxJava, Akka Streams, Mutiny — can subscribe to them without additional bridging.
+
+## Java 9 Flow adapters
+
+`java.util.concurrent.Flow` is the JDK's built-in mirror of the Reactive Streams interfaces. `JdkFlowAdapter` in the `reactor.adapter` package converts between `Flow.Publisher` and Reactor publishers in both directions.
+
+### Flow.Publisher to Flux
+
+```java
+import reactor.adapter.JdkFlowAdapter;
+import java.util.concurrent.Flow;
+
+Flow.Publisher<String> flowPublisher = getFlowPublisher();
+
+Flux<String> flux = JdkFlowAdapter.flowPublisherToFlux(flowPublisher);
+```
+
+Once wrapped, the `Flux` supports all Reactor operators — `map`, `filter`, `flatMap`, `retry`, and so on.
+
+### Flux or Mono to Flow.Publisher
+
+```java
+import reactor.adapter.JdkFlowAdapter;
+import java.util.concurrent.Flow;
+
+Flux<String> flux = Flux.just("a", "b", "c");
+
+Flow.Publisher<String> flowPublisher = JdkFlowAdapter.publisherToFlowPublisher(flux);
+```
+
+Use this direction when an API expects a `Flow.Publisher` — for example, `java.net.http.HttpClient.sendAsync` with a `BodyPublisher`.
+
+<Note>
+`JdkFlowAdapter` works with any `org.reactivestreams.Publisher`, not just Reactor types. You can pass a `Mono`, a `Flux`, or any other Reactive Streams publisher to `publisherToFlowPublisher`.
+</Note>
+
+## CompletableFuture and CompletionStage
+
+Reactor provides several factory methods on `Mono` for wrapping future-based APIs.
+
+### Wrapping CompletableFuture
+
+```java
+CompletableFuture<User> future = userService.findByIdAsync(id);
+
+Mono<User> mono = Mono.fromFuture(future);
+```
+
+If the `Mono` is cancelled, `fromFuture` cancels the underlying `CompletableFuture` by default. To suppress cancellation propagation, pass `true` as the second argument:
+
+```java
+Mono<User> mono = Mono.fromFuture(future, true); // cancellation not propagated
+```
+
+To trigger the `CompletableFuture` lazily — once per subscription rather than eagerly before assembly — pass a `Supplier`:
+
+```java
+Mono<User> mono = Mono.fromFuture(() -> userService.findByIdAsync(id));
+```
+
+### Wrapping CompletionStage
+
+`Mono.fromCompletionStage` is the generalized form that accepts any `CompletionStage`, which is the common supertype of `CompletableFuture`:
+
+```java
+CompletionStage<String> stage = someAsyncCall();
+
+Mono<String> mono = Mono.fromCompletionStage(stage);
+```
+
+A lazy supplier overload is also available:
+
+```java
+Mono<String> mono = Mono.fromCompletionStage(() -> someAsyncCall());
+```
+
+### Converting Mono back to CompletableFuture
+
+```java
+Mono<String> mono = fetchResult();
+
+CompletableFuture<String> future = mono.toFuture();
+```
+
+`toFuture()` subscribes immediately and completes the future when the `Mono` emits a value, or completes it exceptionally when the `Mono` errors. If the `Mono` completes empty, the future completes with `null`.
+
+## Java Streams
+
+`Flux.fromStream` wraps a `java.util.stream.Stream` into a cold `Flux`. The stream is closed automatically on completion, error, or cancellation.
+
+```java
+Stream<String> stream = Files.lines(Path.of("data.txt"));
+
+Flux<String> flux = Flux.fromStream(stream);
+```
+
+<Warning>
+A `Stream` cannot be consumed more than once. If your pipeline could re-subscribe (for example through `retry()` or `repeat()`), pass a `Supplier<Stream>` instead so a fresh stream is opened on each subscription:
+
+```java
+Flux<String> flux = Flux.fromStream(() -> Files.lines(Path.of("data.txt")));
+```
+</Warning>
+
+## Iterables and collections
+
+`Flux.fromIterable` wraps any `Iterable` — including `List`, `Set`, and custom implementations — into a cold `Flux`:
+
+```java
+List<String> items = List.of("alpha", "beta", "gamma");
+
+Flux<String> flux = Flux.fromIterable(items);
+```
+
+The operator inspects the `Iterable`'s `Spliterator` to determine whether the sequence is finite, which allows it to discard remaining elements correctly on cancellation.
+
+## Callable and blocking code
+
+`Mono.fromCallable` wraps a `Callable` into a cold `Mono`. The callable is invoked on each subscription. This is the standard way to adapt blocking library calls into a reactive pipeline:
+
+```java
+Mono<Config> config = Mono.fromCallable(() -> configService.loadBlocking());
+```
+
+To avoid blocking a Reactor thread, schedule the callable on an appropriate `Scheduler`:
+
+```java
+Mono<Config> config = Mono.fromCallable(() -> configService.loadBlocking())
+    .subscribeOn(Schedulers.boundedElastic());
+```
+
+<Tip>
+Use `Schedulers.boundedElastic()` for blocking I/O wrapped with `fromCallable`. It is sized to handle concurrent blocking calls without starving the `parallel` or `single` schedulers used for non-blocking work.
+</Tip>
+
+## Reactive Streams interoperability
+
+Because `Flux` and `Mono` implement `org.reactivestreams.Publisher`, any library that consumes a Reactive Streams `Publisher` can subscribe to them directly — no adapter required. Similarly, any Reactive Streams `Publisher` from another library can be wrapped into a `Flux` using `Flux.from(publisher)` or into a `Mono` using `Mono.from(publisher)`:
+
+```java
+// Wrap any RS Publisher as a Flux
+org.reactivestreams.Publisher<Item> rsPublisher = thirdPartyLibrary.getPublisher();
+Flux<Item> flux = Flux.from(rsPublisher);
+
+// Wrap any RS Publisher as a Mono (assumes at most one element)
+Mono<Item> mono = Mono.from(rsPublisher);
+```
+
+<CardGroup cols={2}>
+  <Card title="Creating publishers" icon="circle-plus" href="/operators/creating">
+    Survey the full range of factory methods for creating Flux and Mono from values, events, and external sources.
+  </Card>
+  <Card title="Schedulers & Threading" icon="microchip" href="/schedulers/overview">
+    Learn how to move blocking work off the main Reactor thread pools using subscribeOn and boundedElastic.
+  </Card>
+</CardGroup>

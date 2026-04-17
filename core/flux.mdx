@@ -1,0 +1,194 @@
+---
+title: "Flux: reactive publisher for 0–N element sequences"
+description: "Flux is Project Reactor's general-purpose reactive publisher that emits zero to N elements and terminates with a completion or error signal."
+---
+
+`Flux<T>` is Project Reactor's general-purpose reactive type. It implements the Reactive Streams `Publisher<T>` contract and can emit any number of elements — from zero up to an unbounded sequence — before terminating with either an `onComplete` or `onError` signal. Every signal, including terminal ones, is optional: a `Flux` with no `onNext` events and an `onComplete` is a valid empty sequence, while a `Flux` with no terminal signal is a valid infinite sequence.
+
+<Note>
+  If the underlying publisher will emit at most one item, prefer `Mono<T>` instead — it carries stronger cardinality semantics and allows the compiler to enforce the single-value contract.
+</Note>
+
+## How Flux works
+
+A `Flux` is lazy: no work happens until a `Subscriber` calls `subscribe()`. At that point the upstream pipeline is assembled in reverse (from subscriber to source) and each stage requests demand via `Subscription.request(n)`. This pull-based model is the foundation of Reactive Streams backpressure.
+
+Each element travels through the chain as an `onNext(T)` signal. When the source is exhausted it emits `onComplete`. If something goes wrong at any stage it emits `onError(Throwable)`. Marble diagrams — the horizontal timelines in Reactor's documentation and Javadoc — visualise this signal flow for each operator.
+
+## Creating a Flux
+
+Use the static factory methods on `Flux` to create sequences from existing data or time-based sources.
+
+<Steps>
+  <Step title="Emit known values with just()">
+    The simplest factory accepts one or more pre-known values and completes immediately after emitting them.
+
+    ```java
+    // Single element
+    Flux<String> single = Flux.just("hello");
+
+    // Multiple elements (vararg)
+    Flux<String> words = Flux.just("alpha", "beta", "gamma");
+    ```
+  </Step>
+
+  <Step title="Wrap a collection with fromIterable()">
+    Turn any `Iterable` — a `List`, `Set`, or custom collection — into a `Flux`.
+
+    ```java
+    List<Integer> data = List.of(1, 2, 3, 4, 5);
+    Flux<Integer> fromList = Flux.fromIterable(data);
+    ```
+  </Step>
+
+  <Step title="Emit an integer range with range()">
+    Produce a sequence of consecutive integers starting at `start` for `count` elements.
+
+    ```java
+    // Emits 1, 2, 3, 4, 5
+    Flux<Integer> numbers = Flux.range(1, 5);
+    ```
+  </Step>
+
+  <Step title="Emit periodic ticks with interval()">
+    Create an infinite `Flux<Long>` that emits 0, 1, 2, … at a fixed period on the parallel scheduler.
+
+    ```java
+    import java.time.Duration;
+
+    // Emits 0L, 1L, 2L, ... every 500 ms — never completes on its own
+    Flux<Long> ticks = Flux.interval(Duration.ofMillis(500));
+    ```
+  </Step>
+
+  <Step title="Create empty and error sequences">
+    Represent the terminal states directly when no data is available or when a failure must be propagated.
+
+    ```java
+    // Immediately completes with no elements
+    Flux<String> empty = Flux.empty();
+
+    // Immediately errors every subscriber
+    Flux<String> failed = Flux.error(new IllegalStateException("source unavailable"));
+    ```
+  </Step>
+</Steps>
+
+## Subscribing
+
+Calling `subscribe()` triggers the pipeline. The no-argument overload subscribes and discards every element, which is mainly useful in tests. The overloaded variants accept lambdas for `onNext`, `onError`, and `onComplete`.
+
+<CodeGroup>
+
+```java Minimal subscribe
+// Subscribes and discards all elements
+Flux.range(1, 5).subscribe();
+```
+
+```java onNext only
+Flux.just("a", "b", "c")
+    .subscribe(element -> System.out.println("received: " + element));
+```
+
+```java onNext and onError
+Flux.<String>error(new RuntimeException("boom"))
+    .subscribe(
+        element  -> System.out.println("received: " + element),
+        error    -> System.err.println("error: " + error.getMessage())
+    );
+```
+
+```java onNext, onError, and onComplete
+Flux.range(1, 3)
+    .subscribe(
+        element  -> System.out.println("item: " + element),
+        error    -> System.err.println("error: " + error.getMessage()),
+        ()       -> System.out.println("done")
+    );
+```
+
+</CodeGroup>
+
+<Warning>
+  Never block inside a `subscribe()` lambda in a reactive pipeline — doing so can starve the event-loop thread and cause deadlocks. Use `subscribeOn` / `publishOn` together with `Schedulers` to move blocking work off the reactive thread.
+</Warning>
+
+## Common operators
+
+Reactor ships hundreds of operators. The table below covers the ones you will encounter most often.
+
+<CardGroup cols={2}>
+  <Card title="map" icon="arrow-right-arrow-left">
+    Synchronously transform each element one-to-one. The mapper is applied on the same thread that emits each element.
+
+    ```java
+    Flux.range(1, 5)
+        .map(n -> n * 2)
+        // emits 2, 4, 6, 8, 10
+        .subscribe(System.out::println);
+    ```
+  </Card>
+
+  <Card title="filter" icon="filter">
+    Let only matching elements through. Non-matching elements are discarded without being propagated downstream.
+
+    ```java
+    Flux.range(1, 10)
+        .filter(n -> n % 2 == 0)
+        // emits 2, 4, 6, 8, 10
+        .subscribe(System.out::println);
+    ```
+  </Card>
+
+  <Card title="flatMap" icon="shuffle">
+    Transform each element into an inner publisher and merge their outputs. Inner publishers are subscribed eagerly, so results may interleave.
+
+    ```java
+    Flux.just("user1", "user2")
+        .flatMap(id -> fetchUserAsync(id))  // returns Mono<User>
+        .subscribe(user -> System.out.println(user.getName()));
+    ```
+  </Card>
+
+  <Card title="take" icon="scissors">
+    Limit the number of elements requested from the source. The subscription is cancelled after `n` elements are received.
+
+    ```java
+    Flux.interval(Duration.ofMillis(100))
+        .take(5)
+        // emits 0L, 1L, 2L, 3L, 4L then completes
+        .subscribe(System.out::println);
+    ```
+  </Card>
+
+  <Card title="collectList" icon="list">
+    Buffer every element and emit them all at once as a `Mono<List<T>>` when the source completes. Useful for bridging into imperative code.
+
+    ```java
+    Mono<List<Integer>> listMono = Flux.range(1, 5)
+        .collectList();
+
+    listMono.subscribe(list -> System.out.println(list));
+    // prints [1, 2, 3, 4, 5]
+    ```
+  </Card>
+
+  <Card title="reduce" icon="compress">
+    Aggregate all elements into a single accumulated value and emit it as a `Mono<A>` on completion.
+
+    ```java
+    Mono<Integer> sum = Flux.range(1, 5)
+        .reduce(0, Integer::sum);
+
+    sum.subscribe(System.out::println); // prints 15
+    ```
+  </Card>
+</CardGroup>
+
+## Marble diagrams
+
+Every operator in the Flux Javadoc includes a marble diagram: a horizontal timeline representing the element sequence, with filled circles for `onNext` events and vertical bars for `onComplete`. An `X` marks an `onError`. Reading these diagrams is the fastest way to understand what an operator does before reading the prose description.
+
+<Tip>
+  Browse the "which operator do I need?" appendix in the Project Reactor reference documentation to find the right operator for a given transformation goal, then check its marble diagram to confirm the behaviour.
+</Tip>

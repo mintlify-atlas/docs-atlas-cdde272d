@@ -1,0 +1,270 @@
+---
+title: "Transforming and combining reactive sequences in Reactor"
+description: "Explore Flux and Mono operators for mapping, filtering, combining, collecting, and windowing sequences, with concrete Project Reactor code examples."
+---
+
+Reactor ships with a rich operator vocabulary for reshaping, filtering, and combining reactive sequences without breaking the Reactive Streams contract. All operators are non-blocking, composable, and return a new publisher — they never mutate the upstream source. This page groups the most commonly used operators by purpose and explains when to prefer one over another.
+
+## Mapping operators
+
+Mapping operators transform each element of a sequence into something else, preserving the element count unless the operator explicitly changes it (e.g. `flatMap`).
+
+<CardGroup cols={2}>
+  <Card title="map()" icon="arrow-right">
+    Synchronous 1-to-1 transformation. The mapping function must not return `null` or block.
+
+    ```java
+    Flux<Integer> lengths = Flux.just("alpha", "beta", "gamma")
+        .map(String::length);
+    // emits: 5, 4, 5
+    ```
+  </Card>
+  <Card title="flatMap()" icon="shuffle">
+    Asynchronous 1-to-N transformation. Each source element is mapped to a `Publisher` whose items are merged **eagerly** (interleaved). Inner publishers are subscribed to immediately — order is not preserved.
+
+    ```java
+    Flux<String> results = Flux.just("user1", "user2")
+        .flatMap(id -> userService.findById(id)); // returns Mono<String>
+    ```
+  </Card>
+  <Card title="concatMap()" icon="bars">
+    Same as `flatMap()` but **sequential**: the next inner publisher is subscribed to only after the previous one completes. Order matches the source.
+
+    ```java
+    Flux<String> ordered = Flux.just("a", "b", "c")
+        .concatMap(letter -> fetchData(letter));
+    ```
+  </Card>
+  <Card title="switchMap()" icon="right-left">
+    Maps each element to a `Publisher` and subscribes to the new one, **cancelling the previous** inner subscription. Only the latest inner publisher's emissions reach downstream.
+
+    ```java
+    // Classic autocomplete: cancel old search when user types again
+    Flux<Result> live = keystrokes
+        .switchMap(query -> searchService.search(query));
+    ```
+  </Card>
+</CardGroup>
+
+### flatMap vs concatMap vs switchMap
+
+Understanding which mapping operator to use is one of the most important decisions when building reactive pipelines:
+
+| Operator | Inner subscriptions | Order | Use case |
+|---|---|---|---|
+| `flatMap` | All at once (eager) | Not guaranteed | Parallel async calls where order doesn't matter |
+| `concatMap` | One at a time | Preserved | Sequential processing where order matters |
+| `switchMap` | Cancel previous | Latest only | Live search, rate-limiting by latest signal |
+
+<Warning>
+Using `flatMap` when you expect ordered results is a common mistake. If inner publishers complete at different speeds, the output order will differ from the input order. Use `concatMap` when ordering must be preserved, or `flatMapSequential` to merge eagerly but reorder results.
+</Warning>
+
+## Filtering operators
+
+Filtering operators pass a subset of elements downstream, based on predicate logic or positional rules.
+
+```java
+Flux<Integer> source = Flux.range(1, 10);
+
+// filter: keep only even numbers
+Flux<Integer> evens = source.filter(n -> n % 2 == 0);
+
+// take: first 3 elements only
+Flux<Integer> first3 = source.take(3);
+
+// skip: drop the first 4 elements
+Flux<Integer> after4 = source.skip(4);
+
+// distinct: deduplicate by natural equality
+Flux<String> unique = Flux.just("a", "b", "a", "c")
+    .distinct();
+
+// distinctUntilChanged: suppress consecutive duplicates only
+Flux<String> noConsecutiveDups = Flux.just("a", "a", "b", "b", "a")
+    .distinctUntilChanged();
+// emits: "a", "b", "a"
+```
+
+<Tip>
+`distinctUntilChanged()` is much cheaper than `distinct()` because it only needs to remember the last seen value rather than the full set of previously emitted values.
+</Tip>
+
+## Combining operators
+
+Combining operators merge two or more publishers into a single stream.
+
+<CardGroup cols={2}>
+  <Card title="Flux.merge()" icon="code-merge">
+    Subscribe to all sources eagerly and interleave their emissions as they arrive. Completes when all sources complete.
+
+    ```java
+    Flux<String> merged = Flux.merge(
+        Flux.just("a", "b").delayElements(Duration.ofMillis(100)),
+        Flux.just("1", "2")
+    );
+    // order depends on timing
+    ```
+  </Card>
+  <Card title="Flux.concat()" icon="link">
+    Subscribe to sources sequentially — next source is subscribed only after the previous completes. Order is deterministic.
+
+    ```java
+    Flux<String> all = Flux.concat(
+        Flux.just("first"),
+        Flux.just("second"),
+        Flux.just("third")
+    );
+    // emits: "first", "second", "third"
+    ```
+  </Card>
+  <Card title="Flux.zip()" icon="file-zipper">
+    Pair up the n-th element from each source into a `Tuple`. Completes as soon as the shortest source completes.
+
+    ```java
+    Flux<Tuple2<String, Integer>> zipped = Flux.zip(
+        Flux.just("a", "b", "c"),
+        Flux.just(1, 2, 3)
+    );
+    // emits: ("a",1), ("b",2), ("c",3)
+    ```
+  </Card>
+  <Card title="Mono.zip()" icon="object-group">
+    Combine the results of multiple `Mono` publishers when all have emitted. Returns a `Tuple`.
+
+    ```java
+    Mono<Tuple2<User, Profile>> combined = Mono.zip(
+        userService.getUser(id),
+        profileService.getProfile(id)
+    );
+    ```
+  </Card>
+  <Card title="Flux.combineLatest()" icon="arrows-to-dot">
+    Whenever any source emits, combine the **most recent** value from every source through a combinator function.
+
+    ```java
+    Flux<String> live = Flux.combineLatest(
+        temperatureSource,
+        humiditySource,
+        (temp, humidity) -> temp + "°C / " + humidity + "%"
+    );
+    ```
+  </Card>
+  <Card title="zipWith()" icon="right-left">
+    Instance-level zip with a second publisher. Pairs elements positionally.
+
+    ```java
+    Flux<String> labeled = ids.zipWith(names,
+        (id, name) -> id + "=" + name);
+    ```
+  </Card>
+</CardGroup>
+
+## Collecting operators
+
+Collecting operators buffer all upstream elements and emit a single aggregate result when the upstream completes. They always return a `Mono`.
+
+```java
+Flux<Integer> numbers = Flux.range(1, 5);
+
+// collectList: gather into a List
+Mono<List<Integer>> list = numbers.collectList();
+// emits: [1, 2, 3, 4, 5]
+
+// collectMap: build a Map keyed by a function
+Mono<Map<Integer, String>> map = Flux.just("one", "two", "three")
+    .collectMap(String::length, s -> s.toUpperCase());
+// emits: {3="ONE", 5="THREE"} (collisions keep last)
+
+// reduce: fold into a single accumulated value
+Mono<Integer> sum = numbers.reduce(0, Integer::sum);
+// emits: 15
+
+// scan: like reduce but emits each intermediate accumulation
+Flux<Integer> runningTotal = numbers.scan(0, Integer::sum);
+// emits: 0, 1, 3, 6, 10, 15
+```
+
+<Note>
+`collectList()`, `collectMap()`, and `reduce()` all hold the entire upstream in memory. Avoid them on unbounded or very large sequences. For large data sets, prefer `window()` or `buffer()` to process chunks incrementally.
+</Note>
+
+## Windowing and batching operators
+
+These operators group elements from a single `Flux` into smaller chunks for batch processing.
+
+<CardGroup cols={2}>
+  <Card title="buffer()" icon="boxes-stacked">
+    Accumulate elements into `List` chunks. Emits a `Flux<List<T>>`.
+
+    ```java
+    // Fixed-size batches of 3
+    Flux<List<Integer>> batches = Flux.range(1, 9)
+        .buffer(3);
+    // emits: [1,2,3], [4,5,6], [7,8,9]
+
+    // Time-based batches
+    Flux<List<Event>> timed = events
+        .buffer(Duration.ofSeconds(1));
+    ```
+  </Card>
+  <Card title="window()" icon="table-cells">
+    Similar to `buffer()` but each chunk is itself a `Flux<T>` rather than a `List`. Useful when each window needs streaming processing.
+
+    ```java
+    // Windows of 5 elements each
+    Flux<Flux<Integer>> windows = Flux.range(1, 20)
+        .window(5);
+
+    windows.flatMap(window -> window.reduce(0, Integer::sum))
+           .subscribe(System.out::println);
+    // emits the sum of each window
+    ```
+  </Card>
+  <Card title="groupBy()" icon="layer-group">
+    Split the upstream into sub-streams keyed by a classifier function. Returns `Flux<GroupedFlux<K,T>>`. Each `GroupedFlux` must be consumed; unconsumed groups will stall the pipeline.
+
+    ```java
+    Flux.just("alpha", "bravo", "charlie", "beta")
+        .groupBy(s -> s.charAt(0))
+        .flatMap(group -> group
+            .collectList()
+            .map(list -> group.key() + ": " + list))
+        .subscribe(System.out::println);
+    // "a: [alpha]", "b: [bravo, beta]", "c: [charlie]"
+    ```
+  </Card>
+</CardGroup>
+
+## Side-effect operators (`doOn*`)
+
+`doOn*` operators let you observe signals and execute side effects (logging, metrics, cleanup) **without modifying the sequence**. They are sometimes called "peek" operators. Each call returns the same sequence with an additional callback attached.
+
+```java
+Flux.range(1, 5)
+    .doOnSubscribe(sub -> log.info("Subscribed"))
+    .doOnNext(n -> log.debug("Received: {}", n))
+    .doOnError(e -> log.error("Error: {}", e.getMessage()))
+    .doOnComplete(() -> log.info("Completed"))
+    .doFinally(signalType -> log.info("Terminated with: {}", signalType))
+    .subscribe();
+```
+
+<CardGroup cols={2}>
+  <Card title="doOnNext()" icon="circle-arrow-right">
+    Invoked for every element emitted by the upstream. Does not affect the element.
+  </Card>
+  <Card title="doOnError()" icon="circle-exclamation">
+    Invoked when the upstream terminates with an error. The error continues propagating downstream unchanged.
+  </Card>
+  <Card title="doOnComplete()" icon="circle-check">
+    Invoked when the upstream sends an `onComplete` signal. Not invoked on error.
+  </Card>
+  <Card title="doFinally()" icon="flag-checkered">
+    Always invoked on any terminal signal: complete, error, or cancel. Receives a `SignalType` so you can distinguish the cause.
+  </Card>
+</CardGroup>
+
+<Tip>
+Prefer `doFinally()` over combining `doOnComplete()` + `doOnError()` + `doOnCancel()` when the cleanup logic is the same regardless of how the sequence ended — it's both shorter and less error-prone.
+</Tip>

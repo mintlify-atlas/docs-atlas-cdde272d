@@ -1,0 +1,206 @@
+---
+title: "Error handling and recovery strategies in Reactor pipelines"
+description: "Master Reactor's error-handling operators: onErrorReturn, onErrorResume, onErrorMap, retry, and retryWhen with exponential backoff via Retry.backoff."
+---
+
+In Reactive Streams, an error is a **terminal event**. The moment `onError` propagates through the chain, the sequence stops — no more `onNext` signals will be delivered. Reactor provides a set of operators that let you intercept errors in the middle of a pipeline and transform them into a recovery sequence, a fallback value, or a different exception, without relying on try/catch blocks scattered through callbacks.
+
+<Note>
+Error-handling operators do **not** resume the original failing sequence. They replace the terminated upstream with a new sequence (the fallback). The original sequence is permanently terminated.
+</Note>
+
+## Static fallback: `onErrorReturn`
+
+`onErrorReturn` is the reactive equivalent of a `catch` block that returns a constant default value. The sequence terminates normally (with `onComplete`) after emitting the fallback.
+
+```java
+// Always return a default on any error
+Flux<String> safe = Flux.just("a", "b")
+    .map(s -> riskyTransform(s))
+    .onErrorReturn("DEFAULT");
+
+// Filter by exception type — only handle specific errors
+Flux<String> typed = Flux.just("a", "b")
+    .map(s -> riskyTransform(s))
+    .onErrorReturn(TimeoutException.class, "TIMEOUT_DEFAULT");
+
+// Filter by predicate on the exception
+Flux<String> conditional = Flux.just(10, 0, 5)
+    .map(n -> "100 / " + n + " = " + (100 / n))
+    .onErrorReturn(e -> e instanceof ArithmeticException, "division error");
+```
+
+## Convert error to completion: `onErrorComplete`
+
+If you want to ignore errors and treat them as a normal completion — propagating only the elements emitted so far — use `onErrorComplete`. This is equivalent to swallowing the exception.
+
+```java
+Flux<Integer> partial = Flux.just(1, 2, 3)
+    .map(n -> {
+        if (n == 3) throw new RuntimeException("stop here");
+        return n;
+    })
+    .onErrorComplete();
+// emits: 1, 2 — then completes (error is swallowed)
+```
+
+<Warning>
+`onErrorComplete` silently discards the error signal. Use it only when you have deliberately decided the error is safe to ignore. Always log or meter the error before swallowing it via `doOnError`.
+</Warning>
+
+## Fallback sequence: `onErrorResume`
+
+`onErrorResume` provides a richer recovery path: instead of a single value, you supply a function that receives the `Throwable` and returns a fallback `Publisher`. The downstream seamlessly continues with the fallback sequence.
+
+```java
+// Fall back to a cache when the remote call fails
+Flux<String> withFallback = Flux.just("key1", "key2")
+    .flatMap(key -> remoteService.fetch(key)
+        .onErrorResume(e -> localCache.get(key))
+    );
+```
+
+You can inspect the error and branch to different fallback sequences:
+
+```java
+Flux<String> smart = Flux.just("timeout1", "unknown", "key2")
+    .flatMap(key -> remoteService.fetch(key)
+        .onErrorResume(error -> {
+            if (error instanceof TimeoutException) {
+                return localCache.get(key);           // use cache on timeout
+            } else if (error instanceof NotFoundException) {
+                return Mono.just("not-found");        // sentinel value
+            } else {
+                return Flux.error(error);             // re-propagate others
+            }
+        })
+    );
+```
+
+<Note>
+Placing `onErrorResume` **inside** the `flatMap` lambda applies recovery per element. Placing it **after** the `flatMap` call applies recovery at the pipeline level — a single error terminates the whole outer sequence.
+</Note>
+
+## Error transformation: `onErrorMap`
+
+`onErrorMap` wraps or replaces the original exception with a different one, allowing you to translate low-level or infrastructure exceptions into domain-specific types.
+
+```java
+// Translate a checked JDBC exception into an application exception
+Flux<Order> orders = orderRepo.findAll()
+    .onErrorMap(SQLException.class,
+        ex -> new DataAccessException("DB query failed", ex));
+```
+
+This is equivalent to `onErrorResume(e -> Flux.error(mapFn.apply(e)))` but more concise.
+
+## Side effects on error: `doOnError`
+
+When you want the error to keep propagating unchanged but need to react to it (logging, metrics, alerting), use `doOnError`. It is a "peek" operator — it does not modify the sequence.
+
+```java
+LongAdder failureCount = new LongAdder();
+
+Flux<String> instrumented = remoteService.stream()
+    .doOnError(e -> {
+        failureCount.increment();
+        log.error("Remote stream failed: {}", e.getMessage());
+    });
+// Error still propagates — the sequence is still terminated
+```
+
+## Automatic retry: `retry` and `retryWhen`
+
+`retry(n)` re-subscribes to the upstream source up to `n` times when it terminates with an error. Each re-subscription starts the sequence from the beginning.
+
+```java
+// Retry up to 3 times on any error
+Flux<String> resilient = remoteService.fetch()
+    .retry(3);
+```
+
+<Warning>
+`retry` re-subscribes to the **entire** upstream — including any side-effectful operations like HTTP calls or database inserts. Make sure your upstream is safe to re-execute multiple times before using `retry`.
+</Warning>
+
+### `retryWhen` with `Retry.backoff`
+
+`retryWhen` accepts a `Retry` strategy that controls **when** and **how** retries happen. The `Retry.backoff()` factory from `reactor.util.retry.Retry` implements exponential backoff with jitter, which is the standard pattern for resilient retries against external services.
+
+```java
+import reactor.util.retry.Retry;
+import java.time.Duration;
+
+Flux<String> backoffRetry = remoteService.fetch()
+    .retryWhen(Retry.backoff(3, Duration.ofMillis(100))
+        // Grow delay exponentially (100 ms, 200 ms, 400 ms …) up to 10 s
+        .maxBackoff(Duration.ofSeconds(10))
+        // Only retry on specific exception types
+        .filter(e -> e instanceof TransientException)
+        // Custom exception when all retries are exhausted
+        .onRetryExhaustedThrow((spec, signal) ->
+            new ServiceUnavailableException("Gave up after retries", signal.failure()))
+    );
+```
+
+Other `Retry` factories:
+
+```java
+// Fixed delay between retries
+Retry.fixedDelay(5, Duration.ofSeconds(1));
+
+// Retry at most N times with no delay
+Retry.max(5);
+```
+
+### Transient error handling
+
+For long-lived sources that occasionally have bursts of errors followed by recovery, enable `transientErrors(true)` so each burst is counted independently:
+
+```java
+Flux<Integer> stream = dataSource.stream()
+    .retryWhen(Retry.backoff(2, Duration.ofMillis(50))
+        .transientErrors(true));
+// Allows 2 retries per error burst, not 2 retries total
+```
+
+## Error handling inside `flatMap`
+
+A critical distinction: where you place your error-handling operator determines its scope.
+
+```java
+// Per-element recovery — one failed element falls back; others proceed
+Flux<String> perElement = Flux.just("key1", "bad-key", "key3")
+    .flatMap(key -> remoteService.fetch(key)
+        .onErrorResume(e -> Mono.just("fallback-for-" + key))  // inside flatMap
+    );
+// emits: "result-key1", "fallback-for-bad-key", "result-key3"
+
+// Pipeline-level recovery — first error terminates the outer Flux
+Flux<String> pipelineLevel = Flux.just("key1", "bad-key", "key3")
+    .flatMap(key -> remoteService.fetch(key))
+    .onErrorResume(e -> Mono.just("global-fallback"));  // outside flatMap
+// emits: "result-key1", "global-fallback" (key3 is never processed)
+```
+
+## Complete error-handling example
+
+```java
+Flux<OrderConfirmation> processOrders(Flux<Order> orders) {
+    return orders
+        .flatMap(order ->
+            paymentService.charge(order)
+                .doOnError(e -> metrics.incrementCounter("payment.error",
+                    "type", e.getClass().getSimpleName()))
+                .onErrorMap(PaymentDeclinedException.class,
+                    e -> new OrderException("Payment declined: " + e.getReason(), e))
+                .retryWhen(Retry.backoff(2, Duration.ofMillis(200))
+                    .filter(e -> e instanceof TransientNetworkException))
+                .onErrorResume(e -> Mono.just(OrderConfirmation.failed(order, e)))
+        );
+}
+```
+
+<Tip>
+Layer your error operators from most specific to most general: narrow-type `onErrorMap` or `onErrorResume` first, then broad fallbacks last. This prevents accidentally swallowing errors you didn't intend to handle.
+</Tip>

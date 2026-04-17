@@ -1,97 +1,73 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Project Reactor: Non-Blocking Reactive Streams for the JVM"
+description: "Project Reactor is a reactive programming library for building non-blocking, backpressure-aware applications on the JVM with Flux and Mono publishers."
 ---
 
-## Setting up
+Project Reactor is a foundational reactive programming library for the JVM that implements the [Reactive Streams](https://www.reactive-streams.org/) specification. It provides `Flux` (0–N elements) and `Mono` (0–1 elements) as first-class reactive types with over 200 composable operators, flexible scheduling, and built-in testing utilities — all without blocking a thread.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Add Reactor to your project and write your first Flux and Mono in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Reactive Programming" icon="bolt" href="/reactive-programming">
+    Learn the core concepts behind reactive, non-blocking, backpressure-aware programming.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Flux" icon="wave-sine" href="/core/flux">
+    Explore the Flux publisher for sequences of 0–N elements with rich operator chains.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Mono" icon="circle-dot" href="/core/mono">
+    Work with Mono for 0–1 element publishers with full error and completion handling.
   </Card>
-</Columns>
+  <Card title="Operators Guide" icon="wrench" href="/operators/creating">
+    Discover how to create, transform, and combine reactive sequences effectively.
+  </Card>
+  <Card title="Testing with StepVerifier" icon="flask" href="/testing/step-verifier">
+    Write deterministic tests for reactive pipelines using StepVerifier.
+  </Card>
+  <Card title="Schedulers" icon="clock" href="/schedulers/overview">
+    Control threading and concurrency with Reactor's built-in schedulers.
+  </Card>
+  <Card title="API Reference" icon="code" href="/api/flux">
+    Full API reference for all public types: Flux, Mono, Sinks, Schedulers, and more.
+  </Card>
+</CardGroup>
 
-## Create beautiful pages
+## Why Project Reactor?
 
-Everything you need to create world-class documentation.
+Reactor is the backbone of [Spring WebFlux](https://docs.spring.io/spring-framework/docs/current/reference/html/web-reactive.html) and is used widely across the JVM ecosystem for building high-throughput, low-latency services.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Non-blocking" icon="forward">
+    Build services that scale without holding threads, reducing resource consumption dramatically.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Backpressure-aware" icon="gauge">
+    Flow control is built in — consumers signal demand, preventing overwhelming fast producers.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Composable operators" icon="layer-group">
+    Over 200 operators to filter, transform, combine, and error-handle reactive streams.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Production-ready" icon="shield-check">
+    Micrometer integration, debug agents, and extensive testing support for production use.
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Add the dependency">
+    Add `io.projectreactor:reactor-core:3.8.5` to your Maven or Gradle project. See the [Quickstart](/quickstart) for full dependency setup.
+  </Step>
+  <Step title="Create your first Flux or Mono">
+    Use factory methods like `Flux.just()`, `Flux.fromIterable()`, or `Mono.fromCallable()` to create reactive sequences.
+  </Step>
+  <Step title="Compose operators">
+    Chain operators like `map()`, `filter()`, `flatMap()`, and `onErrorResume()` to build your pipeline.
+  </Step>
+  <Step title="Subscribe">
+    Trigger execution by calling `subscribe()` or blocking with `block()` in non-reactive contexts.
+  </Step>
+</Steps>
+
+<Note>
+  Reactor requires **Java 8 or later**. It officially supports Java 8, 11, and 21+ (including Virtual Threads via `Schedulers.boundedElastic()`).
+</Note>

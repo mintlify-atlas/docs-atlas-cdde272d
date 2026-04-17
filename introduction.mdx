@@ -1,0 +1,85 @@
+---
+title: "Project Reactor: Non-Blocking Reactive Library for the JVM"
+description: "Project Reactor is a fully non-blocking reactive library for the JVM that implements Reactive Streams and powers Spring WebFlux at scale."
+---
+
+Project Reactor is a fully non-blocking reactive programming foundation for the JVM. It implements the [Reactive Streams](https://www.reactive-streams.org/) specification and provides two composable asynchronous sequence APIs — `Flux` for sequences of 0 to N elements and `Mono` for sequences of 0 or 1 element — alongside efficient demand management in the form of backpressure. Reactor integrates directly with the Java 8 functional APIs, including `CompletableFuture`, `Stream`, and `Duration`, making it a natural fit for modern JVM applications.
+
+## Core publisher types
+
+Reactor exposes two primary types that you will use in almost every reactive pipeline.
+
+**`Flux<T>`** is a Reactive Streams `Publisher` that emits 0 to N elements and then terminates with either a completion signal or an error. It is the right choice whenever a sequence can contain multiple items — database result sets, event streams, paginated API responses, and so on.
+
+```java
+Flux.fromIterable(getSomeLongList())
+    .filter(s -> s.startsWith("reactor"))
+    .map(String::toUpperCase)
+    .take(3)
+    .subscribe(System.out::println);
+```
+
+**`Mono<T>`** is a Reactive Streams `Publisher` constrained to at most one element. Use it to model async operations that produce a single result or complete without a value, such as HTTP requests, database lookups, and write confirmations.
+
+```java
+Mono.fromCallable(System::currentTimeMillis)
+    .map(time -> "Current time: " + time)
+    .subscribe(System.out::println);
+```
+
+<Note>
+Nothing happens in a Reactor pipeline until a `Subscriber` calls `subscribe()`. The chain you build is a lazy, reusable description of the computation — not an eager execution.
+</Note>
+
+## Relationship to Reactive Streams
+
+Reactor implements the [Reactive Streams specification](https://www.reactive-streams.org/) (version 1.0.3). Both `Flux` and `Mono` are fully compliant `Publisher` implementations. The four interfaces defined by Reactive Streams — `Publisher`, `Subscriber`, `Subscription`, and `Processor` — are the common contract that lets Reactor interoperate with other compliant libraries and runtimes.
+
+The Reactive Streams interfaces were integrated into the JDK itself as `java.util.concurrent.Flow` in Java 9. Reactor provides adapters to and from the `Flow` types, so you can use Reactor in any Java 9+ environment without losing interoperability.
+
+## Spring WebFlux
+
+Reactor is the reactive foundation that powers [Spring WebFlux](https://docs.spring.io/spring-framework/reference/web/webflux.html), Spring's non-blocking web framework. If you use Spring Boot with the WebFlux starter, you are already using Reactor. `Flux` and `Mono` appear throughout Spring Data's reactive repositories, Spring Security's reactive support, and Spring Cloud Gateway.
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Backpressure" icon="gauge-high" href="/operators/backpressure">
+    Consumers signal producers exactly how many elements they can handle, preventing unbounded buffering and out-of-memory errors under load.
+  </Card>
+  <Card title="Rich operator vocabulary" icon="wand-magic-sparkles" href="/operators/transforming">
+    Hundreds of built-in operators — map, flatMap, filter, zip, merge, retry, timeout — compose into readable, declarative pipelines.
+  </Card>
+  <Card title="Scheduler-based threading" icon="microchip" href="/schedulers/overview">
+    `subscribeOn` and `publishOn` let you move work between thread pools without blocking, using named `Schedulers` like `parallel` and `boundedElastic`.
+  </Card>
+  <Card title="Reactive Streams compliant" icon="check-circle">
+    Both `Flux` and `Mono` implement the Reactive Streams `Publisher` contract, ensuring interoperability with any compliant library including RxJava and Akka Streams.
+  </Card>
+  <Card title="Testing support" icon="flask" href="/testing/step-verifier">
+    `reactor-test` ships `StepVerifier`, a fluent test API that lets you assert on emitted signals, errors, and completion without writing callbacks.
+  </Card>
+  <Card title="Debugging tools" icon="bug" href="/debugging/reactor-tools">
+    `reactor-tools` is a Java agent that enriches stack traces with assembly-time context, making it far easier to trace where in your pipeline an error originated.
+  </Card>
+</CardGroup>
+
+## What's in the ecosystem
+
+Reactor Core (`io.projectreactor:reactor-core`) is the foundation, but the broader ecosystem extends it further:
+
+- **reactor-netty** — Non-blocking network drivers for HTTP (including WebSockets), TCP, and UDP, built on top of Netty and Reactor Core.
+- **reactor-test** — Test utilities including `StepVerifier` and `PublisherProbe` for reactive unit tests.
+- **reactor-tools** — A Java agent for improved debugging, with production-safe stack trace enrichment.
+- **Reactor Addons** — Extra operators and adapters provided by the community.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Add Reactor to your project and write your first Flux and Mono pipelines in minutes.
+  </Card>
+  <Card title="Reactive programming concepts" icon="book-open" href="/reactive-programming">
+    Understand the fundamentals: blocking vs. non-blocking, backpressure, and the Publisher–Subscriber model.
+  </Card>
+</CardGroup>

@@ -1,0 +1,134 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Project Reactor",
+  "projectDescription": "A non-blocking reactive programming library for the JVM implementing Reactive Streams with Flux and Mono publishers, rich operator sets, schedulers, and testing utilities.",
+  "theme": "palm",
+  "primaryColor": "#6cb33c",
+  "lightColor": "#4d6a34",
+  "darkColor": "#34332c",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "reactive-programming"
+            ]
+          },
+          {
+            "group": "Core Types",
+            "pages": [
+              "core/flux",
+              "core/mono",
+              "core/sinks",
+              "core/parallel-flux"
+            ]
+          },
+          {
+            "group": "Operators & Patterns",
+            "pages": [
+              "operators/creating",
+              "operators/transforming",
+              "operators/error-handling",
+              "operators/backpressure"
+            ]
+          },
+          {
+            "group": "Schedulers & Threading",
+            "pages": [
+              "schedulers/overview",
+              "schedulers/context-propagation"
+            ]
+          },
+          {
+            "group": "Testing & Debugging",
+            "pages": [
+              "testing/step-verifier",
+              "testing/virtual-time",
+              "debugging/reactor-tools",
+              "debugging/hooks"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/micrometer",
+              "integrations/kotlin",
+              "integrations/java-interop"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Publishers",
+            "pages": [
+              "api/flux",
+              "api/mono",
+              "api/parallel-flux",
+              "api/connectable-flux"
+            ]
+          },
+          {
+            "group": "Utilities",
+            "pages": [
+              "api/sinks",
+              "api/schedulers",
+              "api/context",
+              "api/retry"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Flux: reactive publisher for 0-N elements with 200+ operators",
+    "Mono: reactive publisher for 0-1 elements",
+    "Non-blocking backpressure via Reactive Streams spec",
+    "Schedulers for flexible thread switching (publishOn/subscribeOn)",
+    "Sinks API for programmatic signal emission",
+    "ParallelFlux for CPU-intensive parallel workloads",
+    "StepVerifier and TestPublisher for reactive unit testing",
+    "ReactorDebugAgent (reactor-tools) for improved stack traces",
+    "Micrometer integration for metrics and observability",
+    "Context propagation for passing data across operator chains",
+    "Kotlin extensions and coroutines interop",
+    "Java 9 Flow and CompletableFuture adapters"
+  ],
+  "publicApiSurface": [
+    "reactor.core.publisher.Flux",
+    "reactor.core.publisher.Mono",
+    "reactor.core.publisher.ParallelFlux",
+    "reactor.core.publisher.ConnectableFlux",
+    "reactor.core.publisher.Sinks",
+    "reactor.core.publisher.Sinks.Many",
+    "reactor.core.publisher.Sinks.One",
+    "reactor.core.publisher.Sinks.Empty",
+    "reactor.core.publisher.Hooks",
+    "reactor.core.publisher.Signal",
+    "reactor.core.publisher.FluxSink",
+    "reactor.core.publisher.MonoSink",
+    "reactor.core.scheduler.Schedulers",
+    "reactor.core.scheduler.Scheduler",
+    "reactor.core.Disposable",
+    "reactor.core.Exceptions",
+    "reactor.core.Scannable",
+    "reactor.util.context.Context",
+    "reactor.util.context.ContextView",
+    "reactor.util.retry.Retry",
+    "reactor.util.retry.RetryBackoffSpec",
+    "reactor.adapter.JdkFlowAdapter",
+    "reactor.test.StepVerifier",
+    "reactor.test.publisher.TestPublisher",
+    "reactor.test.publisher.PublisherProbe",
+    "reactor.test.scheduler.VirtualTimeScheduler",
+    "reactor.tools.agent.ReactorDebugAgent"
+  ]
+}

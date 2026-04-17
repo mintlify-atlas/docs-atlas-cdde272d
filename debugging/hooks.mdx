@@ -1,0 +1,210 @@
+---
+title: "Reactor Hooks: global operator lifecycle callbacks"
+description: "Register named, removable Hooks callbacks to intercept operator assembly, dropped elements, and errors across all Flux and Mono pipelines globally."
+---
+
+Reactor's `Hooks` API provides a set of global, overridable callbacks that are invoked at
+specific points in the lifecycle of every operator — when an operator is assembled into a
+chain, when an element is dropped, or when an error occurs outside a subscriber's normal
+error path. They are useful for cross-cutting concerns like tracing, instrumentation,
+logging, and test assertions.
+
+<Warning>
+`Hooks` are **global** and **static**. They affect every `Flux` and `Mono` in the JVM
+process. Register and reset them carefully, especially in test code where a forgotten hook
+can bleed into other tests.
+</Warning>
+
+## onEachOperator
+
+`Hooks.onEachOperator()` intercepts every operator at assembly time — each time you call
+`.map()`, `.filter()`, `.flatMap()`, etc. on any `Flux` or `Mono`. The function receives
+the `Publisher` representing that operator and can return a wrapped replacement.
+
+```java
+// Unnamed hook — identified by the function's toString()
+Hooks.onEachOperator(publisher -> {
+    System.out.println("Operator assembled: " + publisher);
+    return publisher;
+});
+
+// Named hook — can be removed individually later
+Hooks.onEachOperator("myTracer", publisher -> {
+    Metrics.counter("reactor.operator.assembly").increment();
+    return publisher;
+});
+```
+
+Multiple hooks accumulate and are applied in registration order. Registering the same
+key twice replaces the old sub-hook at the same position in the chain.
+
+<Warning>
+Do **not** use `Flux`, `Mono`, or `ParallelFlux` APIs inside an `onEachOperator`
+function. Doing so would trigger the hook recursively, causing a `StackOverflowError`.
+Use `Hooks.convertToFluxBypassingHooks(publisher)` or
+`Hooks.convertToMonoBypassingHooks(publisher, false)` to safely wrap a `Publisher`
+without re-entering the hook.
+</Warning>
+
+## onLastOperator
+
+`Hooks.onLastOperator()` is like `onEachOperator` but fires only for the **last** operator
+assembled before `subscribe()` is called on a chain. This is the operator that sits
+closest to the subscriber and is a useful place to inject cross-cutting subscriber-side
+behavior such as context enrichment or MDC propagation.
+
+```java
+Hooks.onLastOperator("mdcPropagator", publisher ->
+    Hooks.convertToFluxBypassingHooks(publisher)
+        .doOnEach(signal -> MDC.put("requestId", signal.getContextView()
+            .getOrDefault("requestId", "unknown")))
+);
+```
+
+Named variants and reset semantics are the same as `onEachOperator`:
+
+```java
+Hooks.onLastOperator("myHook", fn);
+Hooks.resetOnLastOperator("myHook");
+Hooks.resetOnLastOperator(); // remove all onLastOperator hooks
+```
+
+## onOperatorError
+
+`Hooks.onOperatorError()` intercepts errors that occur within an operator's signal
+processing (e.g. an exception thrown inside a `map` function). The hook is a
+`BiFunction<Throwable, Object, Throwable>` where the second argument is the element being
+processed when the error occurred (may be `null`).
+
+```java
+// Add enrichment logic to every operator error
+Hooks.onOperatorError("errorEnricher", (error, element) -> {
+    // Attach the element that caused the error as additional context
+    if (element != null) {
+        error.addSuppressed(new RuntimeException("Failed on element: " + element));
+    }
+    return error;
+});
+```
+
+Remove a specific sub-hook or reset all:
+
+```java
+Hooks.resetOnOperatorError("errorEnricher");
+Hooks.resetOnOperatorError(); // reset all onOperatorError hooks
+```
+
+## onNextDropped
+
+`Hooks.onNextDropped()` is called when an `onNext` signal arrives after a downstream
+subscriber has already cancelled or after the sequence has terminated. The default
+behavior is to log at DEBUG level.
+
+```java
+// Capture dropped elements for post-test assertions
+List<Object> dropped = new CopyOnWriteArrayList<>();
+Hooks.onNextDropped(dropped::add);
+
+// ... run the test ...
+
+assertThat(dropped).containsExactly("lateValue");
+
+Hooks.resetOnNextDropped(); // restore default (logging)
+```
+
+To make dropped items fail loudly (e.g. in strict test scenarios):
+
+```java
+Hooks.onNextDroppedFail(); // throws Exceptions.failWithCancel() on any dropped item
+```
+
+## onErrorDropped
+
+`Hooks.onErrorDropped()` is called when an error arrives after the subscriber has already
+received a terminal signal or cancelled. The default behavior is to re-throw the error,
+which bubbles it as an unhandled exception.
+
+```java
+Hooks.onErrorDropped(error -> {
+    log.warn("Dropped error (subscriber already terminated): {}", error.getMessage());
+});
+
+// Reset to default (re-throw / bubble)
+Hooks.resetOnErrorDropped();
+```
+
+## onOperatorDebug
+
+`Hooks.onOperatorDebug()` is a special built-in hook that captures assembly stack traces
+for every operator. It is implemented as a named sub-hook on top of `onEachOperator`.
+
+```java
+Hooks.onOperatorDebug();    // enable — best called before any operators are assembled
+Hooks.resetOnOperatorDebug(); // disable
+```
+
+See [Debugging Reactor with ReactorDebugAgent](/debugging/reactor-tools) for a
+comparison with `ReactorDebugAgent`, which provides equivalent information without the
+per-operator stack capture overhead.
+
+## Managing named hooks
+
+Named hooks can be removed individually without disturbing other registered hooks:
+
+```java
+// Register
+Hooks.onEachOperator("metricsHook", metricsTransformer);
+Hooks.onEachOperator("tracingHook", tracingTransformer);
+
+// Remove one
+Hooks.resetOnEachOperator("metricsHook");
+
+// Remove all
+Hooks.resetOnEachOperator();
+```
+
+The same pattern applies to `onLastOperator` and `onOperatorError`:
+
+| Hook | Register with key | Remove one | Remove all |
+|---|---|---|---|
+| `onEachOperator` | `onEachOperator(key, fn)` | `resetOnEachOperator(key)` | `resetOnEachOperator()` |
+| `onLastOperator` | `onLastOperator(key, fn)` | `resetOnLastOperator(key)` | `resetOnLastOperator()` |
+| `onOperatorError` | `onOperatorError(key, fn)` | `resetOnOperatorError(key)` | `resetOnOperatorError()` |
+
+## Performance considerations
+
+<CardGroup cols={2}>
+  <Card title="onEachOperator overhead" icon="gauge-high">
+    Every operator assembly — every `.map()`, `.filter()`, etc. — calls the registered
+    hooks. In a high-throughput service that builds many pipelines, even a lightweight
+    hook body adds measurable latency. Always benchmark before enabling in production.
+  </Card>
+  <Card title="onLastOperator is cheaper" icon="bolt">
+    `onLastOperator` fires only once per subscription rather than once per operator in a
+    chain. Prefer it over `onEachOperator` when the cross-cutting behavior only needs to
+    be applied at subscribe time.
+  </Card>
+  <Card title="onOperatorDebug is expensive" icon="triangle-exclamation">
+    `Hooks.onOperatorDebug()` captures a full `new Exception()` stack trace for every
+    assembled operator. This is suitable for development debugging only. Use
+    `ReactorDebugAgent` in production.
+  </Card>
+  <Card title="Clean up in tests" icon="broom">
+    Always call the corresponding `reset*` method in a test teardown (`@AfterEach`).
+    Forgotten hooks affect every subsequent test in the same JVM process.
+  </Card>
+</CardGroup>
+
+## Complete example: request tracing hook
+
+```java
+// Installed once at application startup
+Hooks.onEachOperator("requestTracing",
+    publisher -> Hooks.convertToFluxBypassingHooks(publisher)
+        .doOnSubscribe(sub -> tracer.startSpan())
+        .doOnTerminate(tracer::endSpan)
+);
+
+// Later, if tracing needs to be disabled at runtime:
+Hooks.resetOnEachOperator("requestTracing");
+```

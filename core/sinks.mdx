@@ -1,0 +1,230 @@
+---
+title: "Sinks: programmatic reactive signal emission"
+description: "Sinks push reactive signals from imperative code into Flux and Mono pipelines, with built-in thread-safety, configurable backpressure, and EmitResult handling."
+---
+
+`Sinks` are the recommended way to programmatically drive a reactive pipeline from imperative code. A sink acts as a signal source that exposes a `Flux` or `Mono` view to consumers while giving producers explicit methods to push `onNext`, `onComplete`, and `onError` signals. Unlike the deprecated `Processor` types they replace, sinks separate the producer API from the subscriber-facing `Publisher` API, making the contract clearer and easier to reason about.
+
+All sinks created through the default `Sinks.*` methods are **thread-safe**: they detect concurrent access and fail fast on one of the conflicting attempts rather than silently producing undefined behavior. For cases where external synchronization is already guaranteed (for example, inside an operator or a Reactive Streams-compliant context), `Sinks.unsafe()` provides lower-overhead variants that skip contention detection.
+
+## Sink types
+
+<CardGroup cols={2}>
+  <Card title="Sinks.One" icon="circle-dot">
+    A promise-like sink that accepts exactly one value or terminal signal. Replays the terminal signal to late subscribers.
+  </Card>
+
+  <Card title="Sinks.Empty" icon="circle">
+    Accepts only a terminal signal — complete or error — with no value. Replays that signal to late subscribers.
+  </Card>
+
+  <Card title="Sinks.Many (unicast)" icon="arrow-right">
+    Broadcasts to a single subscriber only. Buffers elements until the subscriber subscribes.
+  </Card>
+
+  <Card title="Sinks.Many (multicast)" icon="share-nodes">
+    Broadcasts to multiple concurrent subscribers with configurable backpressure behavior.
+  </Card>
+
+  <Card title="Sinks.Many (replay)" icon="rotate-left">
+    Multicast with history: replays past elements to new subscribers according to a configurable retention policy.
+  </Card>
+</CardGroup>
+
+## Creating sinks
+
+### Sinks.one() — single-value promise
+
+```java
+Sinks.One<String> sink = Sinks.one();
+
+// Expose the Mono view to consumers
+Mono<String> result = sink.asMono();
+
+// At some point, emit a value (implicitly completes the Mono)
+sink.tryEmitValue("hello").orThrow();
+```
+
+### Sinks.empty() — terminal-only signal
+
+```java
+Sinks.Empty<Void> doneSink = Sinks.empty();
+
+// Expose the Mono<Void> view
+Mono<Void> completion = doneSink.asMono();
+
+// Signal successful completion with no value
+doneSink.tryEmitEmpty().orThrow();
+```
+
+### Sinks.many().unicast() — single subscriber
+
+```java
+// Buffers all elements until the single subscriber subscribes
+Sinks.Many<Integer> unicast = Sinks.many().unicast().onBackpressureBuffer();
+
+Flux<Integer> flux = unicast.asFlux();
+
+unicast.tryEmitNext(1).orThrow();
+unicast.tryEmitNext(2).orThrow();
+unicast.tryEmitComplete().orThrow();
+
+flux.subscribe(System.out::println); // prints 1, 2
+```
+
+### Sinks.many().multicast() — multiple subscribers
+
+```java
+// Warm-up buffer: remembers up to SMALL_BUFFER_SIZE elements before first subscriber
+Sinks.Many<String> multicast = Sinks.many().multicast().onBackpressureBuffer();
+
+Flux<String> hotFlux = multicast.asFlux();
+
+hotFlux.subscribe(v -> System.out.println("sub1: " + v));
+hotFlux.subscribe(v -> System.out.println("sub2: " + v));
+
+multicast.tryEmitNext("event-A").orThrow();
+multicast.tryEmitNext("event-B").orThrow();
+```
+
+### Sinks.many().replay() — history for late subscribers
+
+<CodeGroup>
+
+```java Replay all
+// All elements pushed to this sink are replayed to new subscribers
+Sinks.Many<Integer> replayAll = Sinks.many().replay().all();
+
+replayAll.tryEmitNext(1).orThrow();
+replayAll.tryEmitNext(2).orThrow();
+
+// Late subscriber receives 1 and 2 immediately
+replayAll.asFlux().subscribe(System.out::println);
+```
+
+```java Replay last N
+// Replay only the last 3 elements
+Sinks.Many<String> lastThree = Sinks.many().replay().limit(3);
+```
+
+```java Replay latest only
+// Replay only the single most-recent element
+Sinks.Many<String> latest = Sinks.many().replay().latest();
+```
+
+</CodeGroup>
+
+## Emitting signals
+
+Every `Sinks.Many` and `Sinks.One` exposes two parallel emit APIs.
+
+### tryEmitNext() — returns an EmitResult
+
+`tryEmitNext` is the atomic, non-blocking approach. It returns an `EmitResult` enum that describes what happened. Check the result to decide how to proceed.
+
+```java
+Sinks.Many<String> sink = Sinks.many().multicast().onBackpressureBuffer();
+
+Sinks.EmitResult result = sink.tryEmitNext("hello");
+
+switch (result) {
+    case OK:
+        // element was accepted
+        break;
+    case FAIL_ZERO_SUBSCRIBER:
+        // no subscriber is listening yet
+        break;
+    case FAIL_OVERFLOW:
+        // the internal buffer is full
+        break;
+    case FAIL_CANCELLED:
+        // the downstream cancelled
+        break;
+    case FAIL_TERMINATED:
+        // the sink already received a terminal signal
+        break;
+    case FAIL_NON_SERIALIZED:
+        // concurrent access was detected (safe sinks only)
+        break;
+}
+```
+
+You can also throw immediately on failure:
+
+```java
+sink.tryEmitNext("hello").orThrow();
+```
+
+### emitNext() — with a failure handler
+
+`emitNext(value, handler)` wraps `tryEmitNext` in a retry loop driven by an `EmitFailureHandler`. The handler decides whether to retry on each non-OK result.
+
+```java
+Sinks.Many<String> sink = Sinks.many().multicast().onBackpressureBuffer();
+
+// Fail immediately on any error
+sink.emitNext("hello", Sinks.EmitFailureHandler.FAIL_FAST);
+
+// Busy-loop for up to 200 ms on FAIL_NON_SERIALIZED (concurrent safe sinks)
+sink.emitNext("world",
+    Sinks.EmitFailureHandler.busyLooping(Duration.ofMillis(200)));
+```
+
+### Completing and erroring
+
+```java
+// Terminate with onComplete
+sink.emitComplete(Sinks.EmitFailureHandler.FAIL_FAST);
+
+// Terminate with onError
+sink.emitError(
+    new RuntimeException("upstream failed"),
+    Sinks.EmitFailureHandler.FAIL_FAST
+);
+```
+
+## Exposing the Flux or Mono view
+
+Always expose only the read-only view to downstream consumers. The sink itself is the producer handle and should remain internal to the producing component.
+
+```java
+public class EventBus {
+
+    private final Sinks.Many<String> sink =
+        Sinks.many().multicast().onBackpressureBuffer();
+
+    // Producer API (internal)
+    public void publish(String event) {
+        sink.emitNext(event, Sinks.EmitFailureHandler.FAIL_FAST);
+    }
+
+    // Consumer API (public)
+    public Flux<String> events() {
+        return sink.asFlux();
+    }
+}
+```
+
+## Thread safety: safe vs unsafe sinks
+
+<CardGroup cols={2}>
+  <Card title="Sinks.many() (safe)" icon="shield-halved">
+    Detects concurrent `tryEmitNext` calls from multiple threads and returns `FAIL_NON_SERIALIZED` on the losing attempt. Use this when the sink is shared across threads without external locking.
+  </Card>
+
+  <Card title="Sinks.unsafe().many() (unsafe)" icon="triangle-exclamation">
+    Skips contention detection for lower overhead. Callers are responsible for ensuring that only one thread calls emit methods at a time. Appropriate inside operators or Reactive Streams contexts.
+  </Card>
+</CardGroup>
+
+```java
+// Safe: detects concurrent access automatically
+Sinks.Many<Integer> safe = Sinks.many().unicast().onBackpressureBuffer();
+
+// Unsafe: caller must serialize access externally
+Sinks.Many<Integer> unsafe = Sinks.unsafe().many().unicast().onBackpressureBuffer();
+```
+
+<Warning>
+  Using `Sinks.unsafe()` without proper external synchronization violates the Reactive Streams specification (rule 1.3) and can cause silent data corruption. Only use `unsafe()` when you are certain about the threading model.
+</Warning>

@@ -1,0 +1,279 @@
+---
+title: "Sinks.Many, Sinks.One, and Sinks.Empty API reference"
+description: "API reference for Sinks: unicast, multicast, and replay Many sinks, One and Empty promises, EmitResult codes, and EmitFailureHandler strategies."
+---
+
+The `Sinks` class is the primary way to programmatically push Reactive Streams signals into a `Flux` or `Mono`. Unlike `FluxSink` or `MonoSink` (which are callback-based), `Sinks` are standalone objects you hold a reference to and emit into at any time. By default, all `Sinks` are thread-safe: concurrent emit attempts are detected and fail fast on one of them. For operator-level use cases where external synchronization is already guaranteed, `Sinks.unsafe()` removes that overhead.
+
+## Factory methods
+
+The three top-level factory methods cover the main use cases:
+
+```java
+// Completion-only (no value)
+Sinks.Empty<Void>   sink = Sinks.empty();
+
+// Single value, like a promise
+Sinks.One<String>   sink = Sinks.one();
+
+// Multiple values, Flux semantics
+Sinks.ManySpec      spec = Sinks.many();
+
+// Unsafe (externally synchronized) equivalents
+Sinks.RootSpec      unsafe = Sinks.unsafe();
+```
+
+<Info>
+All factories return sinks that **replay their terminal signal** (complete or error) to late subscribers, with the exception of some unicast variants.
+</Info>
+
+---
+
+## Sinks.many() builder
+
+`Sinks.many()` returns a `ManySpec` that gives access to three sub-builders targeting different broadcast semantics.
+
+### Unicast — single subscriber
+
+`Sinks.many().unicast()` creates sinks that accept **exactly one** downstream subscriber. Attempting a second subscription causes an error.
+
+| Method | Description |
+|---|---|
+| `<T> Sinks.Many<T> onBackpressureBuffer()` | Unbounded buffer; all elements pushed before subscription are remembered. |
+| `<T> Sinks.Many<T> onBackpressureBuffer(Queue<T> queue)` | Uses the provided `Queue` as the backing buffer. The queue must support SPSC semantics. |
+| `<T> Sinks.Many<T> onBackpressureBuffer(Queue<T> queue, Disposable endCallback)` | Same as above, but calls `endCallback` on terminal signal or cancellation. |
+| `<T> Sinks.Many<T> onBackpressureError()` | No pre-subscription buffering; signals an error on overflow. Only forwards elements pushed *after* subscription. |
+
+```java
+Sinks.Many<String> unicast = Sinks.many().unicast().onBackpressureBuffer();
+
+Flux<String> flux = unicast.asFlux();
+flux.subscribe(System.out::println);
+
+unicast.emitNext("hello", Sinks.EmitFailureHandler.FAIL_FAST);
+unicast.emitNext("world", Sinks.EmitFailureHandler.FAIL_FAST);
+unicast.emitComplete(Sinks.EmitFailureHandler.FAIL_FAST);
+```
+
+### Multicast — multiple subscribers
+
+`Sinks.many().multicast()` broadcasts to all current subscribers. New subscribers only receive elements pushed *after* they subscribe (with a warm-up buffer for the first subscriber window).
+
+| Method | Description |
+|---|---|
+| `<T> Sinks.Many<T> onBackpressureBuffer()` | Warm-up buffer up to `Queues.SMALL_BUFFER_SIZE`. Backpressure honors the lowest demand across subscribers. |
+| `<T> Sinks.Many<T> onBackpressureBuffer(int bufferSize)` | Same as above with a custom buffer size. |
+| `<T> Sinks.Many<T> onBackpressureBuffer(int bufferSize, boolean autoCancel)` | Same; `autoCancel=true` shuts down the sink when the last subscriber cancels. |
+| `<T> Sinks.Many<T> directAllOrNothing()` | No buffering. Returns `FAIL_OVERFLOW` if *any* subscriber has no demand. No subscriber is terminated on overflow. |
+| `<T> Sinks.Many<T> directBestEffort()` | No buffering. Skips slow subscribers; returns `FAIL_OVERFLOW` only if *no* subscriber has demand. |
+
+```java
+Sinks.Many<Integer> multicast = Sinks.many().multicast().onBackpressureBuffer(256);
+
+multicast.asFlux().subscribe(i -> System.out.println("A: " + i));
+multicast.asFlux().subscribe(i -> System.out.println("B: " + i));
+
+multicast.emitNext(1, Sinks.EmitFailureHandler.FAIL_FAST);
+multicast.emitNext(2, Sinks.EmitFailureHandler.FAIL_FAST);
+multicast.emitComplete(Sinks.EmitFailureHandler.FAIL_FAST);
+```
+
+### Replay — replay to late subscribers
+
+`Sinks.many().replay()` keeps a history of elements and replays them to every new subscriber.
+
+| Method | Description |
+|---|---|
+| `<T> Sinks.Many<T> all()` | Remembers and replays every element ever pushed, unbounded. |
+| `<T> Sinks.Many<T> all(int batchSize)` | Same, but optimizes internal storage as linked arrays of `batchSize`. |
+| `<T> Sinks.Many<T> latest()` | Keeps only the last element; replays it to new subscribers. |
+| `<T> Sinks.Many<T> latestOrDefault(T value)` | Same as `latest()`, but replays `value` if no element has been pushed yet. |
+| `<T> Sinks.Many<T> limit(int historySize)` | Replays up to `historySize` most-recent elements. `historySize` must be strictly positive. |
+| `<T> Sinks.Many<T> limit(Duration maxAge)` | Replays elements not older than `maxAge`. Age is checked on signal, not via a background task. |
+| `<T> Sinks.Many<T> limit(Duration maxAge, Scheduler scheduler)` | Same, using the provided `Scheduler` as the time source. |
+| `<T> Sinks.Many<T> limit(int historySize, Duration maxAge)` | Combines a count cap and a time cap; whichever is reached first evicts. |
+| `<T> Sinks.Many<T> limit(int historySize, Duration maxAge, Scheduler scheduler)` | Same with a custom time-source `Scheduler`. |
+
+```java
+// Replay the last 10 elements to new subscribers
+Sinks.Many<String> replay = Sinks.many().replay().limit(10);
+
+replay.emitNext("a", Sinks.EmitFailureHandler.FAIL_FAST);
+replay.emitNext("b", Sinks.EmitFailureHandler.FAIL_FAST);
+
+// Late subscriber immediately receives "a" and "b"
+replay.asFlux().subscribe(System.out::println);
+```
+
+---
+
+## Sinks.one()
+
+`Sinks.one()` creates a `Sinks.One<T>` that behaves like a promise: it accepts a single value (or completion) exactly once. The result is replayed to any late subscriber.
+
+```java
+Sinks.One<String> one = Sinks.one();
+
+Mono<String> mono = one.asMono();
+mono.subscribe(System.out::println);
+
+one.emitValue("result", Sinks.EmitFailureHandler.FAIL_FAST);
+```
+
+---
+
+## Sinks.empty()
+
+`Sinks.empty()` creates a `Sinks.Empty<T>` that can only emit a terminal signal — either `onComplete` or `onError`. No data values are emitted. The terminal signal is replayed to late subscribers.
+
+```java
+Sinks.Empty<Void> empty = Sinks.empty();
+Mono<Void> mono = empty.asMono();
+
+empty.emitEmpty(Sinks.EmitFailureHandler.FAIL_FAST);
+```
+
+---
+
+## Sinks.unsafe()
+
+`Sinks.unsafe()` returns a `RootSpec` that provides the same `empty()`, `one()`, and `many()` factory methods, but the sinks produced are **not thread-safe**. Concurrent access must be externally synchronized. This is intended for operator authors and advanced use cases where the calling context already guarantees serialization.
+
+```java
+// Inside an operator or Subscriber — external serialization guaranteed
+Sinks.Many<String> unsafeSink = Sinks.unsafe().many().unicast().onBackpressureBuffer();
+```
+
+<Warning>
+Using unsafe sinks from multiple threads without external synchronization violates the Reactive Streams specification and will produce undefined behavior.
+</Warning>
+
+---
+
+## `Sinks.Many<T>` interface
+
+The interface for multi-value sinks exposing a `Flux` view.
+
+### Try-emit methods (return `EmitResult`)
+
+| Method | Description |
+|---|---|
+| `EmitResult tryEmitNext(T t)` | Attempts to emit the value. Returns an `EmitResult` indicating success or the failure mode. |
+| `EmitResult tryEmitComplete()` | Attempts to complete the sequence. |
+| `EmitResult tryEmitError(Throwable error)` | Attempts to terminate the sequence with an error. |
+
+### Emit methods (with failure handler)
+
+| Method | Description |
+|---|---|
+| `void emitNext(T t, EmitFailureHandler failureHandler)` | Emits the value; retries via the handler on non-success, then applies a default failure action. |
+| `void emitComplete(EmitFailureHandler failureHandler)` | Completes the sink; retries via the handler if needed. |
+| `void emitError(Throwable error, EmitFailureHandler failureHandler)` | Terminates with error; retries via the handler if needed. |
+
+### Inspection and view
+
+| Method | Description |
+|---|---|
+| `int currentSubscriberCount()` | Returns the current number of active subscribers (best-effort). |
+| `Flux<T> asFlux()` | Returns the `Flux` view of this sink. Always the same instance. |
+
+---
+
+## `Sinks.One<T>` interface
+
+Extends `Empty<T>`. The interface for single-value sinks exposing a `Mono` view.
+
+| Method | Description |
+|---|---|
+| `EmitResult tryEmitValue(@Nullable T value)` | Attempts to emit a value followed by `onComplete`. A `null` value triggers `onComplete` only. |
+| `void emitValue(@Nullable T value, EmitFailureHandler failureHandler)` | Same, with handler-driven retry on failure. |
+| `EmitResult tryEmitEmpty()` | Attempts to complete without a value. |
+| `void emitEmpty(EmitFailureHandler failureHandler)` | Same, with handler-driven retry on failure. |
+| `EmitResult tryEmitError(Throwable error)` | Attempts to terminate with an error. |
+| `void emitError(Throwable error, EmitFailureHandler failureHandler)` | Same, with handler-driven retry on failure. |
+| `int currentSubscriberCount()` | Returns the current number of active subscribers. |
+| `Mono<T> asMono()` | Returns the `Mono` view of this sink. Always the same instance. |
+
+---
+
+## `Sinks.Empty<T>` interface
+
+The base interface for completion-only sinks.
+
+| Method | Description |
+|---|---|
+| `EmitResult tryEmitEmpty()` | Attempts to complete without a value. |
+| `void emitEmpty(EmitFailureHandler failureHandler)` | Same, with handler-driven retry on failure. |
+| `EmitResult tryEmitError(Throwable error)` | Attempts to terminate with an error. |
+| `void emitError(Throwable error, EmitFailureHandler failureHandler)` | Same, with handler-driven retry on failure. |
+| `int currentSubscriberCount()` | Returns the current number of active subscribers. |
+| `Mono<T> asMono()` | Returns the `Mono` view of this sink. Always the same instance. |
+
+---
+
+## `EmitResult` enum
+
+`EmitResult` is returned by all `tryEmit*` methods. It describes whether the emission succeeded or, if not, the specific reason for failure.
+
+| Value | Meaning |
+|---|---|
+| `OK` | Emission was accepted by the sink. |
+| `FAIL_TERMINATED` | The sink was already terminated (complete or error) before this attempt. |
+| `FAIL_OVERFLOW` | The sink's buffer is full; the element could not be enqueued. |
+| `FAIL_CANCELLED` | The downstream subscriber cancelled before this attempt. |
+| `FAIL_NON_SERIALIZED` | Concurrent access was detected; this emission attempt lost the race. |
+| `FAIL_ZERO_SUBSCRIBER` | No subscriber is present and the sink has no capacity to buffer. |
+
+`EmitResult` also provides two convenience methods:
+
+```java
+EmitResult result = sink.tryEmitNext("value");
+
+result.isSuccess();  // true only for OK
+result.isFailure();  // true for everything except OK
+
+// Convert failure to exception
+result.orThrow();
+result.orThrowWithCause(originalException); // use when the signal was itself an error
+```
+
+---
+
+## `EmitFailureHandler` interface
+
+`EmitFailureHandler` is the callback used by `emitNext`, `emitComplete`, and `emitError` to decide whether to retry a failed emission. Implementations may have side effects such as busy-looping.
+
+```java
+public interface EmitFailureHandler {
+    boolean onEmitFailure(SignalType signalType, EmitResult emitResult);
+}
+```
+
+### Built-in handlers
+
+| Constant / Method | Description |
+|---|---|
+| `EmitFailureHandler.FAIL_FAST` | Never retries. Any failure propagates immediately. |
+| `EmitFailureHandler.busyLooping(Duration duration)` | Busy-loops on `FAIL_NON_SERIALIZED` until the deadline elapses. Useful for multi-threaded producers. |
+
+```java
+// Simple: fail immediately on any emission error
+sink.emitNext(value, Sinks.EmitFailureHandler.FAIL_FAST);
+
+// Retry concurrent-access failures for up to 200ms
+sink.emitNext(value, Sinks.EmitFailureHandler.busyLooping(Duration.ofMillis(200)));
+
+// Custom handler: retry overflow up to 3 times, then give up
+int[] attempts = {0};
+sink.emitNext(value, (signalType, emitResult) -> {
+    if (emitResult == Sinks.EmitResult.FAIL_OVERFLOW && attempts[0]++ < 3) {
+        Thread.yield();
+        return true; // retry
+    }
+    return false; // stop
+});
+```
+
+<Note>
+Do not cache a `busyLooping` handler instance for later reuse. The deadline is computed at construction time relative to the current clock, so a cached instance may already be expired.
+</Note>

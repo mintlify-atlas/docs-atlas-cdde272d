@@ -1,0 +1,211 @@
+---
+title: "Using Project Reactor with Kotlin extensions and coroutines"
+description: "Write idiomatic Reactor pipelines in Kotlin using extension functions, null-safety annotations, and coroutines interop via kotlinx-coroutines-reactor."
+---
+
+Reactor's Java API works directly in Kotlin without any changes, but two companion libraries make it more idiomatic: `reactor-kotlin-extensions` provides Kotlin extension functions that let you call Reactor operators in natural Kotlin style, and `kotlinx-coroutines-reactor` bridges Reactor publishers with Kotlin coroutines so you can mix both programming models in the same codebase.
+
+## Kotlin extensions
+
+The `reactor-kotlin-extensions` library is maintained at [github.com/reactor/reactor-kotlin-extensions](https://github.com/reactor/reactor-kotlin-extensions) and published separately from Reactor Core.
+
+<CodeGroup>
+
+```groovy build.gradle
+implementation 'io.projectreactor.kotlin:reactor-kotlin-extensions'
+```
+
+```xml pom.xml
+<dependency>
+  <groupId>io.projectreactor.kotlin</groupId>
+  <artifactId>reactor-kotlin-extensions</artifactId>
+</dependency>
+```
+
+</CodeGroup>
+
+<Note>
+Kotlin extensions must be explicitly imported to be available. Your IDE will suggest the correct import automatically in most cases. Extension packages start with `reactor.kotlin`.
+</Note>
+
+### Idiomatic conversions
+
+The extensions add `toMono()` and `toFlux()` to common types, so you can create publishers directly from values, collections, and exceptions:
+
+| Java | Kotlin with extensions |
+|---|---|
+| `Mono.just("hello")` | `"hello".toMono()` |
+| `Flux.fromIterable(list)` | `list.toFlux()` |
+| `Mono.error(RuntimeException())` | `RuntimeException().toMono()` |
+| `Flux.error(RuntimeException())` | `RuntimeException().toFlux()` |
+| `flux.ofType(Foo::class.java)` | `flux.ofType<Foo>()` |
+| `StepVerifier.create(flux).verifyComplete()` | `flux.test().verifyComplete()` |
+
+### Reified type parameters
+
+Kotlin's reified generics eliminate the need to pass `Class` literals for type-aware operators. Where Java requires `flux.ofType(Foo.class)`, Kotlin with extensions lets you write `flux.ofType<Foo>()`:
+
+```kotlin
+import reactor.kotlin.core.publisher.toFlux
+
+val values: Flux<Any> = listOf("hello", 42, "world", true).toFlux()
+
+val strings: Flux<String> = values.ofType<String>()
+// Equivalent to: values.ofType(String::class.java)
+```
+
+## Null safety
+
+Reactor annotates its entire API with JSR-305 nullability annotations. Kotlin's compiler respects these annotations, which means Reactor types appear as non-nullable or nullable in Kotlin rather than as platform types.
+
+To enable strict null checks, add the `-Xjsr305=strict` compiler flag:
+
+```groovy build.gradle
+tasks.withType(KotlinCompile) {
+    kotlinOptions {
+        freeCompilerArgs += ['-Xjsr305=strict']
+    }
+}
+```
+
+With this flag, the compiler will catch potential `NullPointerException` cases at compile time rather than at runtime.
+
+## Coroutines interop
+
+`kotlinx-coroutines-reactor` lets you use Reactor publishers inside coroutine contexts and convert between the two models.
+
+<CodeGroup>
+
+```groovy build.gradle
+implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-reactor'
+```
+
+```xml pom.xml
+<dependency>
+  <groupId>org.jetbrains.kotlinx</groupId>
+  <artifactId>kotlinx-coroutines-reactor</artifactId>
+</dependency>
+```
+
+</CodeGroup>
+
+### Converting between Flux/Mono and coroutine types
+
+<Steps>
+  <Step title="Await a Mono inside a coroutine">
+    Call `.awaitSingle()` on any `Mono` from within a `suspend` function or coroutine builder to suspend the coroutine until the `Mono` emits its value:
+
+    ```kotlin
+    import kotlinx.coroutines.reactor.awaitSingle
+
+    suspend fun fetchUser(id: String): User {
+        return userRepository.findById(id).awaitSingle()
+    }
+    ```
+
+    Use `.awaitSingleOrNull()` if the `Mono` may complete empty.
+  </Step>
+  <Step title="Convert a Flow to Flux">
+    Call `.asFlux()` on any `kotlinx.coroutines.flow.Flow` to obtain a `Flux` that subscribers can consume with standard Reactor operators:
+
+    ```kotlin
+    import kotlinx.coroutines.flow.Flow
+    import kotlinx.coroutines.reactor.asFlux
+
+    fun eventsAsFlux(events: Flow<Event>): Flux<Event> {
+        return events.asFlux()
+    }
+    ```
+  </Step>
+  <Step title="Convert a Publisher to Flow">
+    Call `.asFlow()` on any `Publisher` (including `Flux` and `Mono`) to obtain a `Flow` you can collect inside a coroutine:
+
+    ```kotlin
+    import kotlinx.coroutines.flow.toList
+    import kotlinx.coroutines.reactor.asFlow
+
+    suspend fun collectAll(flux: Flux<String>): List<String> {
+        return flux.asFlow().toList()
+    }
+    ```
+  </Step>
+  <Step title="Build a Mono with a coroutine">
+    The `mono { }` coroutine builder creates a cold `Mono` that runs a suspend block on subscription:
+
+    ```kotlin
+    import kotlinx.coroutines.reactor.mono
+
+    fun fetchRemoteConfig(): Mono<Config> = mono {
+        val raw = httpClient.get("/config").awaitSingle()
+        Config.parse(raw)
+    }
+    ```
+  </Step>
+  <Step title="Build a Flux with a coroutine">
+    The `flux { }` coroutine builder creates a cold `Flux` that emits elements produced by a `ProducerScope`:
+
+    ```kotlin
+    import kotlinx.coroutines.reactor.flux
+
+    fun paginatedResults(query: String): Flux<Result> = flux {
+        var page = 0
+        while (true) {
+            val results = fetchPage(query, page++).awaitSingle()
+            results.forEach { send(it) }
+            if (results.isEmpty()) break
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+## Practical patterns
+
+### Composing pipelines with trailing lambdas
+
+Kotlin's trailing-lambda syntax makes operator chains with inline lambdas read more naturally than the equivalent Java:
+
+```kotlin
+Flux.range(1, 10)
+    .filter { it % 2 == 0 }
+    .map { it * it }
+    .take(3)
+    .subscribe { println(it) }
+```
+
+### Mixing coroutines and Reactor in a service
+
+```kotlin
+import kotlinx.coroutines.reactor.awaitSingle
+import kotlinx.coroutines.reactor.mono
+import reactor.core.publisher.Flux
+import reactor.core.publisher.Mono
+
+class OrderService(
+    private val orderRepo: OrderRepository,
+    private val notificationFlux: Flux<Notification>
+) {
+    // Expose a Mono from a suspend function
+    fun processOrder(id: String): Mono<Order> = mono {
+        val order = orderRepo.findById(id).awaitSingle()
+        order.copy(status = Status.PROCESSED)
+    }
+
+    // Consume a Flux inside a coroutine
+    suspend fun watchNotifications() {
+        notificationFlux
+            .filter { it.priority == Priority.HIGH }
+            .asFlow()
+            .collect { handle(it) }
+    }
+}
+```
+
+<CardGroup cols={2}>
+  <Card title="reactor-kotlin-extensions" icon="puzzle-piece" href="https://github.com/reactor/reactor-kotlin-extensions">
+    Source code, changelog, and additional extension functions for the Kotlin extensions library.
+  </Card>
+  <Card title="kotlinx-coroutines-reactor" icon="arrow-right-arrow-left" href="https://kotlin.github.io/kotlinx.coroutines/kotlinx-coroutines-reactor/">
+    API reference for the coroutines-reactor integration module.
+  </Card>
+</CardGroup>

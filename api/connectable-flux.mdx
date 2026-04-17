@@ -1,0 +1,196 @@
+---
+title: "ConnectableFlux API reference: multicast hot publishers"
+description: "API reference for ConnectableFlux: hot multicast publishers created via publish() and replay(), with connect(), autoConnect(), and refCount() lifecycle methods."
+---
+
+`ConnectableFlux<T>` is an abstract subclass of `Flux<T>` that acts as a hot multicast source. Unlike a regular cold `Flux` (which creates a new independent subscription for each subscriber), a `ConnectableFlux` maintains a single upstream subscription and broadcasts every signal to all currently connected downstream subscribers. The upstream does not start producing until `connect()` is explicitly called, giving you control over exactly when the source begins emitting relative to subscriber readiness.
+
+A `ConnectableFlux` is created by calling `publish()` or `replay()` on an existing `Flux`.
+
+<Info>
+Hot sources are useful when you need multiple subscribers to share the same underlying stream — for example, broadcasting live events, sharing an expensive HTTP response, or replaying recent history to late subscribers.
+</Info>
+
+---
+
+## Creation
+
+`ConnectableFlux` instances are obtained by calling the following instance methods on any `Flux<T>`:
+
+```java
+// Multicast: subscribers share the live stream from the point they subscribe
+// (no history; late subscribers miss past elements)
+public final ConnectableFlux<T> publish()
+public final ConnectableFlux<T> publish(int prefetch)
+
+// Replay: late subscribers receive all previously emitted elements
+public final ConnectableFlux<T> replay()
+
+// Replay a bounded history (last N elements)
+public final ConnectableFlux<T> replay(int history)
+
+// Replay elements emitted within the last ttl duration
+public final ConnectableFlux<T> replay(Duration ttl)
+
+// Replay bounded by both element count and time
+public final ConnectableFlux<T> replay(int history, Duration ttl)
+public final ConnectableFlux<T> replay(int history, Duration ttl, Scheduler timer)
+```
+
+<Note>
+`publish()` is a thin multicast: subscribers only receive elements emitted after they subscribe. `replay()` buffers past elements and delivers them to late subscribers upon subscription.
+</Note>
+
+---
+
+## Connecting to the upstream
+
+### Manual connect
+
+`connect()` starts the upstream subscription. All currently registered downstream subscribers begin receiving elements. Returns a `Disposable` that can be used to disconnect.
+
+```java
+// Connect the upstream; returns a Disposable to disconnect manually
+public final Disposable connect()
+
+// Connect and receive the Disposable via a consumer callback
+public abstract void connect(Consumer<? super Disposable> cancelSupport)
+```
+
+**Example — manual connect with two subscribers:**
+
+```java
+ConnectableFlux<Integer> hot = Flux.range(1, 5)
+    .delayElements(Duration.ofMillis(100))
+    .publish();
+
+// Register subscribers before connecting
+hot.subscribe(v -> System.out.println("Sub1: " + v));
+hot.subscribe(v -> System.out.println("Sub2: " + v));
+
+// Now start the upstream — both subscribers receive all 5 elements
+Disposable connection = hot.connect();
+
+// Later, disconnect:
+// connection.dispose();
+```
+
+---
+
+## Automatic connect strategies
+
+Rather than calling `connect()` manually, you can use automatic strategies that connect and disconnect based on subscriber count.
+
+### `autoConnect`
+
+Connects automatically when the minimum number of subscribers subscribe. The connection persists until the upstream terminates; it does not disconnect when all subscribers cancel.
+
+```java
+// Connect when the first subscriber subscribes
+public final Flux<T> autoConnect()
+
+// Connect when minSubscribers have subscribed
+public final Flux<T> autoConnect(int minSubscribers)
+
+// Connect when minSubscribers have subscribed; receive the Disposable via callback
+public final Flux<T> autoConnect(int minSubscribers, Consumer<? super Disposable> cancelSupport)
+```
+
+**Example — connect on first subscriber:**
+
+```java
+Flux<Integer> shared = Flux.range(1, 10)
+    .publish()
+    .autoConnect();  // upstream starts when the first subscriber arrives
+
+shared.subscribe(v -> System.out.println("A: " + v));
+shared.subscribe(v -> System.out.println("B: " + v)); // B only gets elements from this point on
+```
+
+<Warning>
+With `autoConnect`, if all subscribers cancel after connection, the upstream continues running. Use `refCount` if you want the upstream to stop when all subscribers are gone.
+</Warning>
+
+### `refCount`
+
+Connects when a minimum number of subscribers subscribe, and **disconnects when all subscribers cancel** (with an optional grace period). Re-connects if new subscribers arrive after disconnection.
+
+```java
+// Connect on first subscriber; disconnect when all cancel
+public final Flux<T> refCount()
+
+// Connect when minSubscribers have subscribed; disconnect when all cancel
+public final Flux<T> refCount(int minSubscribers)
+
+// Connect when minSubscribers subscribe; disconnect after gracePeriod
+// once all subscribers have cancelled (new subscribers within the grace
+// period cancel the disconnection)
+public final Flux<T> refCount(int minSubscribers, Duration gracePeriod)
+
+// Same as above, with an explicit Scheduler for the grace period timer
+public final Flux<T> refCount(int minSubscribers, Duration gracePeriod, Scheduler scheduler)
+```
+
+**Example — refCount for resource-aware sharing:**
+
+```java
+Flux<String> liveStream = Flux.interval(Duration.ofSeconds(1))
+    .map(tick -> "event-" + tick)
+    .publish()
+    .refCount(2, Duration.ofSeconds(5));
+// Upstream starts when 2 subscribers are present.
+// If all cancel, the upstream disconnects after 5 seconds.
+// A new subscriber within those 5 seconds prevents disconnection.
+```
+
+---
+
+## Comparison of connection strategies
+
+<CardGroup cols={3}>
+  <Card title="connect()" icon="plug">
+    Full manual control. You decide exactly when to start and stop. Returns a `Disposable` for disconnecting.
+  </Card>
+  <Card title="autoConnect(n)" icon="zap">
+    Starts automatically after `n` subscribers. Never stops unless the upstream terminates. Suitable for sources that should run for the application lifetime.
+  </Card>
+  <Card title="refCount(n)" icon="users">
+    Starts after `n` subscribers; stops when all cancel (optionally after a grace period). Best for shared, on-demand resources.
+  </Card>
+</CardGroup>
+
+---
+
+## Full multicast example
+
+The following example demonstrates multicasting an HTTP polling stream to multiple subscribers using `replay` and `refCount`:
+
+```java
+// Poll an endpoint every second, cache the last response for late subscribers
+ConnectableFlux<String> connectable = Flux.interval(Duration.ofSeconds(1))
+    .flatMap(tick -> httpClient.get("/status"))  // Mono<String>
+    .replay(1);  // replay the most recent element to new subscribers
+
+Flux<String> shared = connectable.refCount(1);
+
+// First subscriber triggers the upstream connection
+shared.subscribe(v -> dashboard.update(v));
+
+// Second subscriber immediately receives the last cached value,
+// then subsequent values as they arrive
+shared
+    .delaySubscription(Duration.ofSeconds(3))
+    .subscribe(v -> alerting.check(v));
+```
+
+---
+
+## Inherited operators
+
+`ConnectableFlux<T>` extends `Flux<T>` and inherits all `Flux` operators. One override worth noting:
+
+```java
+// Returns a ConnectableFlux (not a plain Flux) that hides internal details
+@Override
+public final ConnectableFlux<T> hide()
+```

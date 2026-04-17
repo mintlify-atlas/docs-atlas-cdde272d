@@ -1,0 +1,245 @@
+---
+title: "Creating reactive sequences with Flux and Mono types"
+description: "Learn how to create Flux and Mono from static values, collections, time intervals, and programmatic callbacks using Project Reactor's factory methods."
+---
+
+Both `Flux` and `Mono` are created through static factory methods rather than constructors. The factory methods range from simple wrappers around known values or collections, to fully programmatic callbacks that give you a `FluxSink` or `MonoSink` to push signals imperatively. Choosing the right factory depends on where your data comes from and whether backpressure must be honoured at the source level.
+
+## Static factory methods
+
+Static factories are the fastest path when you already have the data in memory or can compute it synchronously.
+
+<CardGroup cols={2}>
+  <Card title="just()" icon="circle-dot">
+    Emit one or more known values and complete. The values are captured eagerly at assembly time.
+
+    ```java
+    Flux<String> flux = Flux.just("alpha", "beta", "gamma");
+    Mono<String> mono = Mono.just("hello");
+    ```
+  </Card>
+  <Card title="fromIterable() / fromArray()" icon="list">
+    Wrap an existing `Iterable` or array. The operator iterates lazily as downstream requests.
+
+    ```java
+    List<Integer> list = List.of(1, 2, 3);
+    Flux<Integer> fromList  = Flux.fromIterable(list);
+    Flux<String>  fromArray = Flux.fromArray(new String[]{"a", "b"});
+    ```
+  </Card>
+  <Card title="fromStream()" icon="water">
+    Wrap a Java `Stream`. Use the `Supplier<Stream>` overload so each subscriber gets a fresh stream — a raw `Stream` can only be consumed once.
+
+    ```java
+    // Safe for multiple subscriptions:
+    Flux<String> flux = Flux.fromStream(() -> Stream.of("x", "y", "z"));
+    ```
+  </Card>
+  <Card title="range()" icon="arrow-right-arrow-left">
+    Emit a consecutive range of integers starting at `start` for `count` items.
+
+    ```java
+    // Emits: 5, 6, 7
+    Flux<Integer> flux = Flux.range(5, 3);
+    ```
+  </Card>
+  <Card title="interval()" icon="clock">
+    Emit a `Long` counter (starting at 0) at a fixed time period on the `Schedulers.parallel()` scheduler. The sequence never completes on its own.
+
+    ```java
+    // Tick every 500 ms: 0, 1, 2, …
+    Flux<Long> ticks = Flux.interval(Duration.ofMillis(500));
+    ```
+  </Card>
+  <Card title="empty() / never() / error()" icon="ban">
+    Terminal-state factories: `empty()` completes immediately, `never()` emits nothing and never completes, and `error()` terminates with the given exception.
+
+    ```java
+    Flux<String> done  = Flux.empty();
+    Flux<String> stuck = Flux.never();
+    Flux<String> bad   = Flux.error(new IllegalStateException("boom"));
+
+    Mono<String> emptyMono = Mono.empty();
+    Mono<String> badMono   = Mono.error(new RuntimeException("failed"));
+    ```
+  </Card>
+</CardGroup>
+
+## Programmatic creation with `create` and `FluxSink`
+
+`Flux.create()` is the go-to factory when you need to bridge a callback-based or listener-based API. The lambda receives a `FluxSink<T>`, which exposes `next()`, `error()`, and `complete()` methods that you can call from any thread and any number of times.
+
+```java
+Flux<String> events = Flux.create(sink -> {
+    MyEventListener<String> listener = new MyEventListener<>() {
+        @Override
+        public void onDataChunk(List<String> chunk) {
+            for (String s : chunk) {
+                sink.next(s);           // emit each item
+            }
+        }
+
+        @Override
+        public void processComplete() {
+            sink.complete();            // signal completion
+        }
+
+        @Override
+        public void processError(Throwable e) {
+            sink.error(e);             // propagate errors
+        }
+    };
+
+    myEventProcessor.register(listener);
+
+    // Clean up when the downstream cancels or the sequence terminates
+    sink.onDispose(() -> myEventProcessor.unregister(listener));
+});
+```
+
+<Note>
+`Flux.create()` does **not** make your code asynchronous. If you block inside the lambda you risk deadlocks. The callback may be invoked from any thread, but the operator itself only adds a bridge layer.
+</Note>
+
+### `FluxSink.OverflowStrategy`
+
+When the downstream subscriber is slower than the producer, you can control what happens to the excess items by passing an `OverflowStrategy` as a second argument to `Flux.create()`.
+
+<CardGroup cols={2}>
+  <Card title="BUFFER (default)" icon="database">
+    Buffer all items that cannot be delivered immediately. Unbounded — can cause `OutOfMemoryError` under sustained overflow.
+  </Card>
+  <Card title="DROP" icon="trash">
+    Silently discard items that arrive while downstream is not ready.
+  </Card>
+  <Card title="LATEST" icon="eye">
+    Keep only the most recent item; older items waiting to be delivered are replaced.
+  </Card>
+  <Card title="ERROR" icon="triangle-exclamation">
+    Signal `IllegalStateException` to the downstream when the internal queue is full.
+  </Card>
+  <Card title="IGNORE" icon="circle-xmark">
+    Completely ignore backpressure. The downstream may receive an `IllegalStateException` when its own queue fills up.
+  </Card>
+</CardGroup>
+
+```java
+Flux<Integer> capped = Flux.create(
+    sink -> {
+        for (int i = 0; i < 1_000; i++) {
+            sink.next(i);
+        }
+        sink.complete();
+    },
+    FluxSink.OverflowStrategy.DROP   // drop items when downstream is slow
+);
+```
+
+## Synchronous generation with `Flux.generate` and `SynchronousSink`
+
+`Flux.generate()` is the right choice for purely synchronous, stateful generation where you produce **exactly one** signal per invocation. The generator `BiFunction` receives the current state and a `SynchronousSink`, updates the state, and returns the next state. Calling `sink.next()` more than once per round is a protocol violation.
+
+<Steps>
+  <Step title="Provide an initial state via a Callable">
+    The state is created fresh for each subscriber, so multiple subscriptions are safe.
+  </Step>
+  <Step title="Emit one item (or error/complete) per invocation">
+    The `BiFunction` is called repeatedly on demand — each downstream request triggers one invocation.
+  </Step>
+  <Step title="Return the updated state">
+    The returned value becomes the `state` argument on the next call.
+  </Step>
+</Steps>
+
+```java
+// Generate the multiplication table of 3 (rows 0–10)
+Flux<String> table = Flux.generate(
+    () -> 0,                               // initial state
+    (state, sink) -> {
+        sink.next("3 x " + state + " = " + (3 * state));
+        if (state == 10) sink.complete();
+        return state + 1;                  // next state
+    }
+);
+```
+
+If your state object holds resources (e.g. a database connection), use the three-argument variant with a cleanup `Consumer`:
+
+```java
+Flux<Row> rows = Flux.generate(
+    () -> dataSource.getConnection(),      // open connection
+    (conn, sink) -> {
+        Row row = conn.fetchNext();
+        if (row == null) sink.complete();
+        else             sink.next(row);
+        return conn;
+    },
+    Connection::close                      // close connection when done
+);
+```
+
+## `Mono.create` with `MonoSink`
+
+`Mono.create()` works like `Flux.create()` but the `MonoSink` only allows a single `success(value)` (or `success()` for empty, or `error(Throwable)`). Subsequent calls are silently dropped.
+
+```java
+Mono<String> asyncResult = Mono.create(sink -> {
+    httpClient.fetchAsync("https://api.example.com/data",
+        response -> sink.success(response.body()),
+        error    -> sink.error(error)
+    );
+
+    // Release the HTTP request if the subscriber cancels
+    sink.onDispose(httpClient::cancelPending);
+});
+```
+
+## Lazy creation with `defer`
+
+`Flux.just()` and `Mono.just()` capture their arguments **at assembly time**. If you need the source to be decided **per subscription** — for example, to capture a `LocalDateTime.now()` at subscription time rather than at pipeline construction time — use `defer`.
+
+```java
+// Without defer: timestamp is the same for every subscriber
+Mono<Instant> eager = Mono.just(Instant.now());
+
+// With defer: each subscriber sees the current time at subscription
+Mono<Instant> lazy = Mono.defer(() -> Mono.just(Instant.now()));
+
+// Flux.defer works the same way
+Flux<String> perSubscription = Flux.defer(() ->
+    Flux.fromIterable(loadItemsFromDatabase())
+);
+```
+
+<Tip>
+`Mono.fromSupplier()` is a more concise alternative to `Mono.defer(() -> Mono.just(supplier.get()))` when you only need to lazily compute a single value.
+</Tip>
+
+## Resource management with `using`
+
+`Flux.using()` and `Mono.using()` implement a reactive try-with-resources pattern. The resource is acquired once per subscription and cleaned up automatically when the sequence completes, errors, or is cancelled — regardless of which path terminates the sequence.
+
+```java
+// Flux.using(resourceSupplier, sourceFactory, resourceCleanup)
+Flux<String> lines = Flux.using(
+    () -> Files.newBufferedReader(Path.of("data.txt")),  // open reader
+    reader -> Flux.fromStream(reader.lines()),            // produce elements
+    reader -> {                                           // always close
+        try { reader.close(); }
+        catch (IOException e) { /* log */ }
+    }
+);
+```
+
+```java
+// Mono.using — same contract for a single-value result
+Mono<String> result = Mono.using(
+    () -> connectionPool.acquire(),
+    conn  -> Mono.fromCallable(() -> conn.querySingle("SELECT …")),
+    conn  -> conn.release()
+);
+```
+
+<Warning>
+The cleanup callback is invoked on every termination path (complete, error, cancel). Make your cleanup idempotent and fast — blocking inside it can delay downstream signals.
+</Warning>

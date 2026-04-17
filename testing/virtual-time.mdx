@@ -1,0 +1,165 @@
+---
+title: "Testing time-dependent sequences with VirtualTimeScheduler"
+description: "Replace real schedulers with VirtualTimeScheduler to test Flux.interval, Mono.delay, and other timed operators instantly without blocking."
+---
+
+Reactive code that uses time-based operators like `Flux.interval`, `Mono.delay`, or
+`Flux.timeout` is awkward to test in real time — a test for a one-day delay would
+literally block for a day. `VirtualTimeScheduler` solves this by replacing Reactor's
+internal schedulers with a fake clock that you advance programmatically, letting the
+entire test run in milliseconds.
+
+## Why real-time schedulers make tests slow
+
+Operators that rely on `Schedulers.parallel()` or `Schedulers.single()` schedule tasks
+on actual threads and respect wall-clock time. In tests this creates two problems:
+
+- **Slow tests** — a `Flux.interval(Duration.ofSeconds(1))` that emits 10 items takes at
+  least 10 seconds per test run.
+- **Flaky tests** — small differences in thread scheduling can cause assertions to arrive
+  slightly too early or too late.
+
+`VirtualTimeScheduler` eliminates both problems by replacing the scheduler factory so
+that timed tasks execute only when you explicitly advance the virtual clock.
+
+## The withVirtualTime pattern
+
+Use `StepVerifier.withVirtualTime()` instead of `StepVerifier.create()`. The publisher
+**must** be created inside the `Supplier` lambda so it picks up the virtual scheduler
+after it has been installed:
+
+```java
+// CORRECT: publisher is created lazily inside the lambda
+StepVerifier.withVirtualTime(() -> Flux.interval(Duration.ofSeconds(1)).take(3))
+    .thenAwait(Duration.ofSeconds(3))
+    .expectNextCount(3)
+    .verifyComplete();
+
+// INCORRECT: publisher created outside the lambda — may not use virtual time
+Flux<Long> ticks = Flux.interval(Duration.ofSeconds(1)).take(3);
+StepVerifier.withVirtualTime(() -> ticks) // ticks was assembled before VTS was set
+    .thenAwait(Duration.ofSeconds(3))
+    .expectNextCount(3)
+    .verifyComplete();
+```
+
+<Warning>
+Always instantiate the `Flux` or `Mono` **inside** the `Supplier` lambda passed to
+`withVirtualTime`. If you capture a pre-existing variable, the operator may have been
+assembled against the real scheduler and virtual time will have no effect.
+</Warning>
+
+## Advancing virtual time with thenAwait
+
+`thenAwait(Duration)` moves the virtual clock forward by the given amount and lets any
+scheduled tasks that fall within that window execute:
+
+```java
+StepVerifier.withVirtualTime(() -> Flux.interval(Duration.ofSeconds(1)).take(5))
+    .expectSubscription()
+    .thenAwait(Duration.ofSeconds(5))   // advance clock 5 seconds
+    .expectNextCount(5)                  // 5 ticks have been emitted
+    .verifyComplete();
+```
+
+## Asserting silence with expectNoEvent
+
+`expectNoEvent(Duration)` advances the clock and fails immediately if any signal
+(including subscription) occurs during that window. It is stricter than `thenAwait`:
+
+```java
+StepVerifier.withVirtualTime(() -> Mono.delay(Duration.ofDays(1)))
+    .expectSubscription()               // consume the subscription event first
+    .expectNoEvent(Duration.ofDays(1))  // nothing should happen for a full day
+    .expectNext(0L)                     // then the delay emits 0
+    .verifyComplete();
+```
+
+<Tip>
+`expectNoEvent` considers the subscription signal itself as an event. If you use it as
+the very first step, it will fail because the subscription always fires immediately.
+Call `expectSubscription()` first to consume that signal, then use `expectNoEvent`.
+</Tip>
+
+## Full example: Flux.interval
+
+```java
+@Test
+void ticksEverySecond() {
+    StepVerifier.withVirtualTime(
+            () -> Flux.interval(Duration.ofSeconds(1)).take(4))
+        .expectSubscription()
+        .expectNoEvent(Duration.ofSeconds(1))   // nothing until first tick
+        .expectNext(0L)
+        .thenAwait(Duration.ofSeconds(3))        // advance past three more ticks
+        .expectNext(1L, 2L, 3L)
+        .verifyComplete();
+}
+```
+
+## Full example: Mono.delay
+
+```java
+@Test
+void delayedMono() {
+    StepVerifier.withVirtualTime(() -> Mono.delay(Duration.ofHours(2)))
+        .expectSubscription()
+        .expectNoEvent(Duration.ofHours(2))
+        .expectNext(0L)
+        .verifyComplete();
+}
+```
+
+## Using VirtualTimeScheduler directly
+
+For test lifecycle control outside of `StepVerifier` (e.g. in JUnit `@BeforeEach`), you
+can install and reset the scheduler manually:
+
+```java
+@BeforeEach
+void setUp() {
+    VirtualTimeScheduler.getOrSet(); // installs VTS globally
+}
+
+@AfterEach
+void tearDown() {
+    VirtualTimeScheduler.reset(); // restores real schedulers
+}
+
+@Test
+void manualAdvance() {
+    VirtualTimeScheduler vts = VirtualTimeScheduler.get();
+
+    Flux<Long> ticks = Flux.interval(Duration.ofSeconds(1), vts);
+
+    StepVerifier.create(ticks.take(2))
+        .then(() -> vts.advanceTimeBy(Duration.ofSeconds(2)))
+        .expectNext(0L, 1L)
+        .verifyComplete();
+}
+```
+
+`VirtualTimeScheduler.getOrSet()` assigns a new `VirtualTimeScheduler` to all
+`Schedulers` factories only if one is not already installed. A snapshot of the original
+factory is taken and will be restored when `VirtualTimeScheduler.reset()` is called.
+
+## Limitations
+
+<CardGroup cols={2}>
+  <Card title="Infinite sequences" icon="infinity">
+    Virtual time does not protect against infinite sequences. An unbounded
+    `Flux.interval` without a `take()` will run forever on the verification thread.
+  </Card>
+  <Card title="External schedulers" icon="clock">
+    Sources subscribed on a scheduler that was created **before** the VTS was installed
+    (e.g. a dedicated `Schedulers.newSingle()`) will not be affected by virtual time.
+  </Card>
+  <Card title="flatMap delays" icon="code-branch">
+    Delays introduced inside operators like `flatMap` can race against `thenAwait`
+    because the inner source may schedule itself after the clock has already moved.
+  </Card>
+  <Card title="All schedulers share the same VTS" icon="share-nodes">
+    Every `Schedulers.*` factory returns the same `VirtualTimeScheduler` instance, which
+    can cause interactions between operators that normally use different schedulers.
+  </Card>
+</CardGroup>

@@ -1,0 +1,203 @@
+---
+title: "ParallelFlux: parallel execution across multiple rails"
+description: "ParallelFlux splits a Flux into rails running concurrently on a scheduler, enabling CPU parallelism for compute-intensive or high-throughput reactive pipelines."
+---
+
+`ParallelFlux<T>` is a specialized publisher that partitions a source `Flux` into a fixed number of **rails** — independent sub-sequences that run concurrently. Each rail is an isolated stream that receives roughly an equal share of the source elements via round-robin distribution. This is the primary mechanism in Project Reactor for exploiting multi-core hardware when processing CPU-intensive work or achieving higher throughput on a set of elements.
+
+By itself, `parallel()` only defines the number of rails; it does not introduce actual concurrency. You must call `runOn(Scheduler)` to assign a scheduler to the rails and make them execute in parallel.
+
+<Info>
+  `ParallelFlux` publishes to an array of subscribers — one per rail — rather than to a single subscriber. This is fundamentally different from `Flux`, which follows the standard Reactive Streams single-subscriber model.
+</Info>
+
+## Creating a ParallelFlux
+
+The entry point is the `parallel()` operator available on any `Flux`.
+
+```java
+import reactor.core.scheduler.Schedulers;
+
+Flux.range(1, 10)
+    .parallel(4)                         // split into 4 rails
+    .runOn(Schedulers.parallel())        // assign parallel scheduler
+    .subscribe(i ->
+        System.out.println(
+            Thread.currentThread().getName() + " -> " + i
+        )
+    );
+```
+
+Without `runOn`, all rails execute on the calling thread — effectively sequential despite the split:
+
+```java
+// No concurrency: all rails run on the main thread
+Flux.range(1, 10)
+    .parallel(2)
+    .subscribe(i -> System.out.println(
+        Thread.currentThread().getName() + " -> " + i
+    ));
+// main -> 1
+// main -> 2
+// ...
+```
+
+With `runOn(Schedulers.parallel())`, rails execute on the scheduler's thread pool:
+
+```java
+// True parallel execution on two threads
+Flux.range(1, 10)
+    .parallel(2)
+    .runOn(Schedulers.parallel())
+    .subscribe(i -> System.out.println(
+        Thread.currentThread().getName() + " -> " + i
+    ));
+// parallel-1 -> 1
+// parallel-2 -> 2
+// parallel-1 -> 3
+// parallel-2 -> 4
+// ...
+```
+
+## Operations on parallel rails
+
+Standard operators — `map`, `filter`, and `flatMap` — apply independently on each rail when used on a `ParallelFlux`.
+
+<Steps>
+  <Step title="map — transform on each rail">
+    Each rail applies the mapping function independently. Because rails run on separate threads, the mapper should be stateless.
+
+    ```java
+    Flux.range(1, 8)
+        .parallel(4)
+        .runOn(Schedulers.parallel())
+        .map(n -> n * n)        // applied in parallel per rail
+        .sequential()
+        .subscribe(System.out::println);
+    ```
+  </Step>
+
+  <Step title="filter — filter on each rail">
+    Elements are filtered independently per rail before being merged back.
+
+    ```java
+    Flux.range(1, 20)
+        .parallel(4)
+        .runOn(Schedulers.parallel())
+        .filter(n -> n % 3 == 0)
+        .sequential()
+        .collectList()
+        .subscribe(System.out::println);
+    ```
+  </Step>
+
+  <Step title="flatMap — async work on each rail">
+    Fan out to inner publishers within each rail. This is the most powerful pattern for I/O-bound parallel work.
+
+    ```java
+    Flux.fromIterable(productIds)
+        .parallel(8)
+        .runOn(Schedulers.boundedElastic())
+        .flatMap(id -> fetchProductFromApi(id))   // returns Mono<Product>
+        .sequential()
+        .subscribe(product -> System.out.println(product.getName()));
+    ```
+  </Step>
+</Steps>
+
+## Merging back to sequential
+
+Once parallel work is complete, merge the rails back into a single `Flux` to continue with sequential operators.
+
+<CardGroup cols={2}>
+  <Card title="sequential()" icon="arrow-down-wide-short">
+    Merges all rails into a single `Flux` without guaranteeing any particular ordering. Elements arrive in the order rails emit them.
+
+    ```java
+    Flux<String> result = Flux.range(1, 100)
+        .parallel(8)
+        .runOn(Schedulers.parallel())
+        .map(n -> "item-" + n)
+        .sequential();   // back to a normal Flux
+    ```
+  </Card>
+
+  <Card title="ordered()" icon="arrow-down-1-9">
+    Merges rails back into a single `Flux` while restoring the original source order, at the cost of additional coordination overhead.
+
+    ```java
+    Flux<Integer> ordered = Flux.range(1, 20)
+        .parallel(4)
+        .runOn(Schedulers.parallel())
+        .map(n -> n * 2)
+        .ordered(Integer::compareTo);
+    ```
+  </Card>
+</CardGroup>
+
+## Accessing individual rails with groups()
+
+`groups()` exposes each rail as an individual `GroupedFlux`, giving you fine-grained control over how each rail is consumed or merged. The key of each `GroupedFlux` is its zero-based rail index.
+
+```java
+Flux.range(1, 12)
+    .parallel(3)
+    .runOn(Schedulers.parallel())
+    .groups()                                    // Flux<GroupedFlux<Integer, Integer>>
+    .flatMap(railFlux -> railFlux
+        .map(n -> "rail-" + railFlux.key() + ": " + n)
+    )
+    .subscribe(System.out::println);
+```
+
+`composeGroup()` applies an operator to every rail as a `Flux` transformation, which is a cleaner alternative to `groups()` when you need a uniform per-rail operator chain:
+
+```java
+Flux<String> result = Flux.range(1, 16)
+    .parallel(4)
+    .runOn(Schedulers.parallel())
+    .composeGroup(rail ->
+        rail
+            .filter(n -> n % 2 == 0)
+            .map(n -> "even: " + n)
+    )
+    .sequential();
+```
+
+## Choosing the number of rails
+
+<CardGroup cols={2}>
+  <Card title="Default (CPU cores)" icon="microchip">
+    Calling `flux.parallel()` with no argument uses `Runtime.getRuntime().availableProcessors()` as the rail count — a sensible default for CPU-bound work.
+
+    ```java
+    Flux.range(1, 1000)
+        .parallel()                       // one rail per CPU core
+        .runOn(Schedulers.parallel())
+        .map(this::cpuIntensiveWork)
+        .sequential()
+        .subscribe(System.out::println);
+    ```
+  </Card>
+
+  <Card title="Explicit rail count" icon="sliders">
+    Specify the number of rails explicitly when you need more or fewer than the core count — for example, to match a thread pool size or to limit resource usage.
+
+    ```java
+    Flux.range(1, 1000)
+        .parallel(8)
+        .runOn(Schedulers.parallel())
+        .map(this::cpuIntensiveWork)
+        .sequential()
+        .subscribe(System.out::println);
+    ```
+  </Card>
+</CardGroup>
+
+<Tip>
+  For I/O-bound parallel work, pair `parallel(n)` with `Schedulers.boundedElastic()` rather than `Schedulers.parallel()`. The bounded elastic scheduler is designed for blocking or variable-duration tasks and avoids saturating the fixed-size parallel pool.
+</Tip>
+
+<Warning>
+  `subscribe(Consumer<T>)` on a `ParallelFlux` runs each lambda once per rail rather than merging first. If you want all elements delivered to a single subscriber, call `sequential()` before subscribing, or use the `subscribe(Subscriber<T>)` overload which implicitly merges the rails.
+</Warning>

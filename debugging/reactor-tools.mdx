@@ -1,0 +1,203 @@
+---
+title: "Debugging Reactor with ReactorDebugAgent"
+description: "Use ReactorDebugAgent to instrument bytecode at load time and get assembly-site stack traces without the runtime cost of Hooks.onOperatorDebug()."
+---
+
+Debugging reactive pipelines is harder than debugging synchronous code. By the time an
+exception surfaces, the call stack only shows Reactor operator internals — not the
+application code that assembled the chain. This guide explains why that happens and
+describes the three approaches Reactor provides to restore actionable stack traces, with
+`ReactorDebugAgent` as the recommended production option.
+
+## The problem: unreadable stack traces
+
+Consider a simple assembly mistake: using `.single()` on a source that can emit more than
+one item.
+
+```
+java.lang.IndexOutOfBoundsException: Source emitted more than one item
+    at reactor.core.publisher.MonoSingle$SingleSubscriber.onNext(MonoSingle.java:129)
+    at reactor.core.publisher.FluxFlatMap$FlatMapMain.tryEmitScalar(FluxFlatMap.java:445)
+    at reactor.core.publisher.FluxFlatMap$FlatMapMain.onNext(FluxFlatMap.java:379)
+    at reactor.core.publisher.FluxMapFuseable$MapFuseableSubscriber.onNext(FluxMapFuseable.java:121)
+    ...
+    at reactor.guide.GuideTests.debuggingCommonStacktrace(GuideTests.java:995)
+```
+
+The stack trace shows Reactor's internal subscriber chain but not where in application
+code the problematic operator was declared. The assembly site (where `.single()` was
+called on the `Flux`) happened on a different thread at a different point in time.
+
+## Three approaches compared
+
+<CardGroup cols={2}>
+  <Card title="ReactorDebugAgent" icon="shield-check">
+    **Recommended for production.** Instruments bytecode at class-load time using a Java
+    agent. Zero per-operator allocation overhead. Requires adding one dependency and one
+    `init()` call.
+  </Card>
+  <Card title="checkpoint()" icon="flag">
+    **Per-operator, lightweight.** Annotates a specific point in a chain. Only instruments
+    the operators you explicitly mark. Good for targeted debugging of a known problem area.
+  </Card>
+  <Card title="Hooks.onOperatorDebug()" icon="bug">
+    **Global, highest overhead.** Captures a full stack trace at assembly time for every
+    single operator in the application. Use only as a last resort in development.
+  </Card>
+</CardGroup>
+
+## ReactorDebugAgent
+
+`ReactorDebugAgent` is a Java agent shipped in the `reactor-tools` artifact. It uses
+[ByteBuddy](https://bytebuddy.net/) to instrument your classes when they are loaded,
+rewriting operator-assembly call sites to capture source location without allocating a
+stack trace object on every operator instantiation.
+
+### Dependency
+
+```xml
+<dependency>
+    <groupId>io.projectreactor</groupId>
+    <artifactId>reactor-tools</artifactId>
+</dependency>
+```
+
+```groovy
+// Gradle
+dependencies {
+    implementation 'io.projectreactor:reactor-tools'
+}
+```
+
+### Activation
+
+Call `ReactorDebugAgent.init()` as early as possible — before any Reactor operators are
+assembled. In a Spring Boot application, place it at the top of `main`:
+
+```java
+public static void main(String[] args) {
+    ReactorDebugAgent.init();
+    SpringApplication.run(Application.class, args);
+}
+```
+
+If classes have already been loaded before `init()` is called (for example, in JUnit 5
+tests), also call `processExistingClasses()` to re-instrument them:
+
+```java
+ReactorDebugAgent.init();
+ReactorDebugAgent.processExistingClasses();
+```
+
+<Warning>
+`processExistingClasses()` iterates over all loaded classes and re-applies
+instrumentation, which takes a few seconds. Use it only when `init()` cannot be called
+early enough.
+</Warning>
+
+### What the enhanced stack trace looks like
+
+After `ReactorDebugAgent` is active, the same error produces:
+
+```
+java.lang.IndexOutOfBoundsException: Source emitted more than one item
+    at reactor.core.publisher.MonoSingle$SingleSubscriber.onNext(MonoSingle.java:127)
+    Suppressed: The stacktrace has been enhanced by Reactor, refer to additional information below:
+Assembly trace from producer [reactor.core.publisher.MonoSingle] :
+    reactor.core.publisher.Flux.single(Flux.java:7915)
+    com.example.MyService.scatterAndGather(MyService.java:42)   // <-- your code
+Error has been observed at the following site(s):
+    *______Flux.single ⇢ at com.example.MyService.scatterAndGather(MyService.java:42)
+    |_ Mono.subscribeOn ⇢ at com.example.MyController.handle(MyController.java:67)
+```
+
+The suppressed exception shows exactly where in your application code the operator was
+assembled, pointing directly to the offending line.
+
+### Running as a standalone Java agent
+
+If ByteBuddy's self-attach is not supported in your environment, run `reactor-tools` as a
+traditional Java agent:
+
+```shell
+java -javaagent:reactor-tools.jar -jar app.jar
+```
+
+## The checkpoint() operator
+
+`checkpoint()` is a targeted alternative that instruments a single point in a specific
+chain. It adds assembly traceback information only at that operator:
+
+```java
+Flux<String> pipeline = fetchData()
+    .map(this::transform)
+    .checkpoint("after-transform")   // traceback captured here
+    .flatMap(this::enrich)
+    .checkpoint("after-enrich");     // and here
+```
+
+When an error propagates through a checkpointed operator, the traceback identifies the
+checkpoint by description:
+
+```
+Assembly trace from producer [...], described as [after-transform]:
+    reactor.core.publisher.Flux.checkpoint(Flux.java:3340)
+    com.example.MyService.buildPipeline(MyService.java:55)
+```
+
+To include the full stack trace at the checkpoint (instead of just the description), use:
+
+```java
+.checkpoint("after-transform", true)
+```
+
+<Tip>
+`checkpoint(String)` — description only, minimal overhead.  
+`checkpoint(String, true)` — description plus full stack capture, same cost as `Hooks.onOperatorDebug()` but scoped to one operator.  
+`checkpoint()` — stack capture only, no description.
+</Tip>
+
+## Hooks.onOperatorDebug()
+
+`Hooks.onOperatorDebug()` enables assembly-time instrumentation globally for every
+operator. It is the simplest option to activate and requires no extra dependency:
+
+```java
+// Call at application start, before any operators are assembled
+Hooks.onOperatorDebug();
+```
+
+It produces the same enriched stack trace format as `ReactorDebugAgent`, but because it
+captures a full stack trace at every single operator assembly site, the performance
+overhead in a busy application can be significant.
+
+```java
+// Reset when no longer needed (e.g. after a test)
+Hooks.resetOnOperatorDebug();
+```
+
+<Warning>
+Do not use `Hooks.onOperatorDebug()` in production under load. The stack trace
+allocation on every operator assembly is expensive. Use `ReactorDebugAgent` instead for
+equivalent information at near-zero overhead.
+</Warning>
+
+## Summary
+
+<Steps>
+  <Step title="Add reactor-tools">
+    Add `io.projectreactor:reactor-tools` as a compile-scope dependency (not test-only).
+  </Step>
+  <Step title="Initialize early">
+    Call `ReactorDebugAgent.init()` before any application code that assembles Reactor
+    pipelines.
+  </Step>
+  <Step title="Use checkpoint() for hot spots">
+    In critical or complex chains, sprinkle `.checkpoint("descriptive-name")` at key
+    points so errors can be correlated back to a named location even without the agent.
+  </Step>
+  <Step title="Reserve onOperatorDebug() for local investigation">
+    When tracking down a hard-to-reproduce bug in development, activate
+    `Hooks.onOperatorDebug()` temporarily and reset it when done.
+  </Step>
+</Steps>

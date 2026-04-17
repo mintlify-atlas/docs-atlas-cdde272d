@@ -1,0 +1,248 @@
+---
+title: "Testing reactive pipelines with StepVerifier"
+description: "Use StepVerifier to write declarative, step-by-step unit tests for Flux and Mono sequences, asserting signals, errors, and completions."
+---
+
+`StepVerifier` is the primary tool in the `reactor-test` library for unit-testing reactive
+sequences. It subscribes to a `Flux` or `Mono` and lets you declare expectations about
+every signal the publisher emits — next values, errors, and completion — before triggering
+the actual verification. If any expectation is violated an `AssertionError` is thrown with
+a meaningful message.
+
+## Dependency
+
+Add `reactor-test` as a test-scoped dependency:
+
+```xml
+<dependency>
+    <groupId>io.projectreactor</groupId>
+    <artifactId>reactor-test</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+## Basic pattern
+
+`StepVerifier.create()` wraps the publisher, and you chain expectations before calling
+`verify()` (or one of its shortcut variants) to trigger the subscription and run the
+scenario.
+
+```java
+StepVerifier.create(Flux.just("foo", "bar"))
+    .expectNext("foo")
+    .expectNext("bar")
+    .expectComplete()
+    .verify();
+```
+
+<Note>
+`verify()` **must** be called, or the publisher is never subscribed to and no assertions
+run. Use `verifyComplete()`, `verifyError()`, or `verifyErrorMessage(String)` as
+convenient one-liner shortcuts that combine the terminal expectation with `verify()`.
+</Note>
+
+## Asserting next values
+
+<CardGroup cols={2}>
+  <Card title="expectNext" icon="equals">
+    Assert one or more exact values in emission order.
+
+    ```java
+    .expectNext("a")
+    .expectNext("b", "c")
+    ```
+  </Card>
+  <Card title="expectNextCount" icon="list-ol">
+    Assert that exactly `n` items are emitted without checking their content.
+
+    ```java
+    .expectNextCount(100)
+    ```
+  </Card>
+  <Card title="expectNextMatches" icon="filter">
+    Assert the next item satisfies a `Predicate`.
+
+    ```java
+    .expectNextMatches(s -> s.startsWith("foo"))
+    ```
+  </Card>
+  <Card title="assertNext" icon="magnifying-glass-check">
+    Consume the next item and run arbitrary assertions via a `Consumer`.
+
+    ```java
+    .assertNext(user -> {
+        assertThat(user.getId()).isNotNull();
+        assertThat(user.getName()).isEqualTo("Alice");
+    })
+    ```
+  </Card>
+</CardGroup>
+
+## Asserting errors
+
+```java
+// Assert any error
+StepVerifier.create(Flux.error(new RuntimeException("boom")))
+    .expectError()
+    .verify();
+
+// Assert a specific error type
+StepVerifier.create(Mono.error(new IllegalArgumentException()))
+    .expectError(IllegalArgumentException.class)
+    .verify();
+
+// Assert the error message (shortcut)
+StepVerifier.create(Flux.error(new RuntimeException("boom")))
+    .expectErrorMessage("boom")
+    .verify();
+```
+
+## Terminal shortcuts
+
+Rather than calling `.expectComplete().verify()` or `.expectError().verify()` in two steps,
+use the combined shortcut methods:
+
+| Shortcut | Equivalent |
+|---|---|
+| `verifyComplete()` | `.expectComplete().verify()` |
+| `verifyError()` | `.expectError().verify()` |
+| `verifyError(Class)` | `.expectError(Class).verify()` |
+| `verifyErrorMessage(String)` | `.expectErrorMessage(String).verify()` |
+
+```java
+StepVerifier.create(Flux.just(1, 2, 3))
+    .expectNextCount(3)
+    .verifyComplete();
+```
+
+## Testing with a timeout
+
+By default `verify()` blocks indefinitely. Pass a `Duration` or set a global default:
+
+```java
+// Per-call timeout
+StepVerifier.create(myFlux)
+    .expectNext("result")
+    .verifyComplete(Duration.ofSeconds(5));
+
+// Global default for all verifiers
+StepVerifier.setDefaultTimeout(Duration.ofSeconds(5));
+```
+
+## Testing with virtual time
+
+For time-sensitive pipelines (e.g. `Flux.interval`, `Mono.delay`), use
+`StepVerifier.withVirtualTime()` to avoid real waiting. The publisher **must** be
+instantiated inside the supplier lambda so that it picks up the virtual scheduler.
+
+```java
+StepVerifier.withVirtualTime(() -> Mono.delay(Duration.ofDays(1)))
+    .expectSubscription()
+    .expectNoEvent(Duration.ofDays(1))
+    .expectNext(0L)
+    .verifyComplete();
+```
+
+See [Testing time-dependent sequences](/testing/virtual-time) for a dedicated guide on
+`VirtualTimeScheduler`.
+
+## Testing with a Context
+
+Pass an initial `Context` through `StepVerifierOptions` to verify context-aware pipelines:
+
+```java
+Context ctx = Context.of("userId", "alice");
+
+StepVerifier.create(
+        Mono.deferContextual(cv -> Mono.just(cv.get("userId"))),
+        StepVerifierOptions.create().withInitialContext(ctx))
+    .expectNext("alice")
+    .verifyComplete();
+```
+
+You can also assert context propagation directly:
+
+```java
+StepVerifier.create(
+        Mono.just(1).map(i -> i + 10),
+        StepVerifierOptions.create().withInitialContext(Context.of("key", "value")))
+    .expectAccessibleContext()
+    .contains("key", "value")
+    .then()
+    .expectNext(11)
+    .verifyComplete();
+```
+
+## Using TestPublisher
+
+`TestPublisher` gives you complete programmatic control over an upstream publisher, making
+it useful for testing operators that depend on specific signal sequences or timing.
+
+```java
+TestPublisher<String> publisher = TestPublisher.create();
+
+StepVerifier.create(publisher.flux().map(String::toUpperCase))
+    .then(() -> publisher.next("hello"))
+    .expectNext("HELLO")
+    .then(() -> publisher.next("world"))
+    .expectNext("WORLD")
+    .then(() -> publisher.complete())
+    .verifyComplete();
+```
+
+You can also assert the publisher's internal state after the scenario:
+
+```java
+publisher.assertSubscribers(1);
+publisher.assertNoSubscribers(); // after cancellation
+```
+
+<Tip>
+Use `TestPublisher.createNoncompliant(Violation...)` to create a publisher that
+intentionally violates the Reactive Streams spec (e.g. `Violation.REQUEST_OVERFLOW`),
+which is useful for testing how your operators handle misbehaving upstreams.
+</Tip>
+
+## Using PublisherProbe
+
+`PublisherProbe` instruments a `Publisher` to track whether it was subscribed to,
+requested, or cancelled. It is useful for asserting which branch of a conditional chain
+(like `switchIfEmpty`) was actually executed.
+
+```java
+public Mono<Void> processOrFallback(Mono<String> commandSource, Mono<Void> fallback) {
+    return commandSource
+        .flatMap(cmd -> executeCommand(cmd).then())
+        .switchIfEmpty(fallback);
+}
+
+@Test
+void testFallbackPathIsUsed() {
+    PublisherProbe<Void> probe = PublisherProbe.empty();
+
+    StepVerifier.create(processOrFallback(Mono.empty(), probe.mono()))
+        .verifyComplete();
+
+    probe.assertWasSubscribed();
+    probe.assertWasRequested();
+    probe.assertWasNotCancelled();
+}
+```
+
+Use `probe.flux()` instead of `probe.mono()` when the probed publisher is a `Flux`.
+
+<Steps>
+  <Step title="Create the probe">
+    `PublisherProbe.empty()` produces a probe that behaves like an empty sequence and
+    records subscription, request, and cancellation events.
+  </Step>
+  <Step title="Inject the probe">
+    Pass `probe.mono()` or `probe.flux()` wherever the probed publisher would be used in
+    your production code.
+  </Step>
+  <Step title="Assert after verification">
+    After `StepVerifier` completes, call `probe.assertWasSubscribed()`,
+    `probe.assertWasRequested()`, or `probe.assertWasNotCancelled()` to verify the
+    execution path.
+  </Step>
+</Steps>

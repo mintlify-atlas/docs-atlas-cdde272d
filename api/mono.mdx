@@ -1,0 +1,379 @@
+---
+title: "Mono API reference: the single-value reactive publisher"
+description: "API reference for reactor.core.publisher.Mono: static factories, transformation, combining, error handling, caching, and threading for single-value sequences."
+---
+
+`Mono<T>` is a Reactive Streams `Publisher` that emits at most one item (via `onNext`) and then terminates with `onComplete`, or emits only `onError`. It is the single-value counterpart to `Flux<T>` and is ideal for representing asynchronous operations that produce a single result — such as HTTP responses, database lookups, or computed aggregates. Operators that would produce more than one element are provided as `flatMapMany` or similar aliases returning a `Flux`.
+
+<Info>
+`Mono<Void>` is the conventional return type for reactive methods that complete without emitting a value (analogous to a `CompletableFuture<Void>`). Use `Mono.empty()` or `Mono.fromRunnable()` to create one.
+</Info>
+
+## Static factories
+
+### Basic value factories
+
+```java
+// Emit a single known value at subscription time
+public static <T> Mono<T> just(T data)
+
+// Emit data only if non-null; complete empty otherwise
+public static <T> Mono<T> justOrEmpty(@Nullable T data)
+public static <T> Mono<T> justOrEmpty(@Nullable Optional<? extends T> data)
+
+// Complete immediately without emitting
+public static <T> Mono<T> empty()
+
+// Immediately emit an error
+public static <T> Mono<T> error(Throwable error)
+public static <T> Mono<T> error(Supplier<? extends Throwable> errorSupplier)
+
+// Never complete or emit (useful for testing timeouts)
+public static <T> Mono<T> never()
+```
+
+### Deferred and callback-based factories
+
+```java
+// Defer Mono creation until each subscription
+public static <T> Mono<T> defer(Supplier<? extends Mono<? extends T>> supplier)
+public static <T> Mono<T> deferContextual(Function<ContextView, ? extends Mono<? extends T>> contextualMonoFactory)
+
+// Programmatic Mono via a MonoSink callback
+public static <T> Mono<T> create(Consumer<MonoSink<T>> callback)
+```
+
+### Adapters for existing APIs
+
+```java
+// From a Callable (null result → empty Mono)
+public static <T> Mono<T> fromCallable(Callable<? extends T> callable)
+
+// From a Supplier (null result → empty Mono)
+public static <T> Mono<T> fromSupplier(Supplier<? extends T> supplier)
+
+// From a Runnable (completes empty after the runnable runs)
+public static <T> Mono<T> fromRunnable(Runnable runnable)
+
+// From a CompletableFuture
+public static <T> Mono<T> fromFuture(CompletableFuture<? extends T> future)
+public static <T> Mono<T> fromFuture(CompletableFuture<? extends T> future, boolean suppressCancel)
+public static <T> Mono<T> fromFuture(Supplier<? extends CompletableFuture<? extends T>> futureSupplier)
+
+// From a CompletionStage
+public static <T> Mono<T> fromCompletionStage(CompletionStage<? extends T> completionStage)
+public static <T> Mono<T> fromCompletionStage(Supplier<? extends CompletionStage<? extends T>> stageSupplier)
+
+// Wrap any Publisher, taking only the first element
+public static <T> Mono<T> from(Publisher<? extends T> source)
+
+// Ignore elements, complete when the source completes
+public static <T> Mono<T> ignoreElements(Publisher<T> source)
+```
+
+### Timing
+
+```java
+// Emit a Long(0) after a fixed delay, then complete
+public static Mono<Long> delay(Duration duration)
+public static Mono<Long> delay(Duration duration, Scheduler timer)
+```
+
+### Combining factories
+
+```java
+// Wait for all sources to complete (Mono<Void>)
+public static Mono<Void> when(Publisher<?>... sources)
+public static Mono<Void> when(Iterable<? extends Publisher<?>> sources)
+
+// Zip two or more Monos into a Tuple (errors cancel others)
+public static <T1, T2> Mono<Tuple2<T1, T2>> zip(Mono<? extends T1> p1, Mono<? extends T2> p2)
+public static <T1, T2, O> Mono<O> zip(Mono<? extends T1> p1, Mono<? extends T2> p2, BiFunction<? super T1, ? super T2, ? extends O> combinator)
+public static <T1, T2, T3> Mono<Tuple3<T1, T2, T3>> zip(Mono<? extends T1> p1, Mono<? extends T2> p2, Mono<? extends T3> p3)
+public static <T1, T2, T3, T4> Mono<Tuple4<T1, T2, T3, T4>> zip(Mono<? extends T1> p1, Mono<? extends T2> p2, Mono<? extends T3> p3, Mono<? extends T4> p4)
+// ... up to 8 sources; also Iterable and vararg combinator variants:
+public static <R> Mono<R> zip(final Iterable<? extends Mono<?>> monos, Function<? super Object[], ? extends R> combinator)
+public static <R> Mono<R> zip(Function<? super Object[], ? extends R> combinator, Mono<?>... monos)
+
+// Pick the fastest source to emit any signal
+@SafeVarargs
+public static <T> Mono<T> firstWithSignal(Mono<? extends T>... monos)
+```
+
+<Note>
+`Mono.zip()` cancels all sources when any source completes empty. If you need all sources to run to completion even when one is empty, use `Mono.zipDelayError()`.
+</Note>
+
+---
+
+## Subscription
+
+```java
+// Fire-and-forget (drops unhandled signals)
+public final Disposable subscribe()
+
+// With callbacks
+public final Disposable subscribe(Consumer<? super T> consumer)
+public final Disposable subscribe(@Nullable Consumer<? super T> consumer, Consumer<? super Throwable> errorConsumer)
+public final Disposable subscribe(
+    @Nullable Consumer<? super T> consumer,
+    @Nullable Consumer<? super Throwable> errorConsumer,
+    @Nullable Runnable completeConsumer)
+public final Disposable subscribe(
+    @Nullable Consumer<? super T> consumer,
+    @Nullable Consumer<? super Throwable> errorConsumer,
+    @Nullable Runnable completeConsumer,
+    @Nullable Consumer<? super Subscription> subscriptionConsumer)
+```
+
+### Blocking operators
+
+<Warning>
+Blocking operators must not be called on a Reactor thread. Use them only at the boundary between reactive and imperative code — for example, in tests or in `main()`.
+</Warning>
+
+```java
+// Block indefinitely; returns null if Mono completes empty
+public @Nullable T block()
+public @Nullable T block(Duration timeout)
+
+// Block and wrap the result in Optional
+public Optional<T> blockOptional()
+public Optional<T> blockOptional(Duration timeout)
+
+// Convert to a CompletableFuture
+public final CompletableFuture<T> toFuture()
+```
+
+**Example — converting a Mono to a CompletableFuture:**
+
+```java
+CompletableFuture<String> future = Mono.just("hello")
+    .map(String::toUpperCase)
+    .toFuture();
+```
+
+---
+
+## Transformation
+
+```java
+// Synchronous 1-to-1 transformation (always produces Mono)
+public final <R> Mono<R> map(Function<? super T, ? extends R> mapper)
+
+// Async transformation that returns a Mono (preserves at-most-one semantics)
+public final <R> Mono<R> flatMap(Function<? super T, ? extends Mono<? extends R>> transformer)
+
+// Async transformation that returns a Publisher (expands to Flux)
+public final <R> Flux<R> flatMapMany(Function<? super T, ? extends Publisher<? extends R>> mapper)
+
+// Filter the single element; empty if predicate fails
+public final Mono<T> filter(final Predicate<? super T> tester)
+
+// Async filter
+public final Mono<T> filterWhen(Function<? super T, ? extends Publisher<Boolean>> asyncPredicate)
+
+// Cast to a different type
+public final <E> Mono<E> cast(Class<E> clazz)
+
+// Provide a default value if Mono completes empty
+public final Mono<T> defaultIfEmpty(T defaultV)
+
+// Switch to an alternate Mono if this one completes empty
+public final Mono<T> switchIfEmpty(Mono<? extends T> alternate)
+```
+
+**Example — flatMap chaining async operations:**
+
+```java
+Mono<Order> order = userRepository.findById(userId)     // Mono<User>
+    .flatMap(user -> orderService.latestOrder(user.id())) // Mono<Order>
+    .defaultIfEmpty(Order.empty());
+```
+
+---
+
+## Combining
+
+Operators that combine this `Mono` with other publishers.
+
+```java
+// Zip with another Mono into a Tuple2
+public final <T2> Mono<Tuple2<T, T2>> zipWith(Mono<? extends T2> other)
+public final <T2, O> Mono<O> zipWith(Mono<? extends T2> other, BiFunction<? super T, ? super T2, ? extends O> combinator)
+
+// Wait for all specified publishers, then complete (ignore elements)
+public final Mono<Void> and(Publisher<?> other)
+
+// After this Mono completes, subscribe to and return another Mono
+public final <V> Mono<V> then(Mono<V> other)
+
+// After this Mono completes, emit a fixed value
+public final <V> Mono<V> thenReturn(V value)
+
+// After this Mono completes, return Mono<Void>
+public final Mono<Void> then()
+
+// After this Mono completes, subscribe to and return a Flux
+public final <V> Flux<V> thenMany(Publisher<V> other)
+
+// Ignore this Mono's element; just signal completion
+public final Mono<Void> thenEmpty(Publisher<Void> other)
+
+// Transform Mono to Flux (alias for flatMapMany with identity)
+public final Flux<T> flux()
+```
+
+**Example — chaining sequence of async steps:**
+
+```java
+userService.createUser(request)          // Mono<User>
+    .flatMap(user -> emailService.send(user.email()))  // Mono<Void>
+    .then(auditService.log("user-created"))            // Mono<Void>
+    .subscribe();
+```
+
+---
+
+## Error handling
+
+```java
+// Fallback to an alternate Mono on error
+public final Mono<T> onErrorResume(Function<? super Throwable, ? extends Mono<? extends T>> fallback)
+public final <E extends Throwable> Mono<T> onErrorResume(Class<E> type, Function<? super E, ? extends Mono<? extends T>> fallback)
+public final Mono<T> onErrorResume(Predicate<? super Throwable> predicate, Function<? super Throwable, ? extends Mono<? extends T>> fallback)
+
+// Emit a fallback value on error (then complete)
+public final Mono<T> onErrorReturn(final T fallbackValue)
+public final <E extends Throwable> Mono<T> onErrorReturn(Class<E> type, T fallbackValue)
+public final Mono<T> onErrorReturn(Predicate<? super Throwable> predicate, T fallbackValue)
+
+// Transform the error signal
+public final Mono<T> onErrorMap(Function<? super Throwable, ? extends Throwable> mapper)
+public final <E extends Throwable> Mono<T> onErrorMap(Class<E> type, Function<? super E, ? extends Throwable> mapper)
+public final Mono<T> onErrorMap(Predicate<? super Throwable> predicate, Function<? super Throwable, ? extends Throwable> mapper)
+
+// Retry immediately
+public final Mono<T> retry()
+public final Mono<T> retry(long numRetries)
+
+// Retry with strategy (backoff, jitter, context, etc.)
+public final Mono<T> retryWhen(Retry retrySpec)
+```
+
+**Example — retry with exponential backoff:**
+
+```java
+import reactor.util.retry.Retry;
+import java.time.Duration;
+
+Mono.fromCallable(() -> remoteCall())
+    .retryWhen(Retry.backoff(5, Duration.ofSeconds(1))
+        .maxBackoff(Duration.ofSeconds(30))
+        .jitter(0.5))
+    .onErrorReturn("default");
+```
+
+---
+
+## Timing
+
+```java
+// Timeout if Mono doesn't emit within the given duration
+public final Mono<T> timeout(Duration timeout)
+public final Mono<T> timeout(Duration timeout, Mono<? extends T> fallback)
+public final Mono<T> timeout(Duration timeout, Scheduler timer)
+public final Mono<T> timeout(Duration timeout, @Nullable Mono<? extends T> fallback, Scheduler timer)
+
+// Timeout triggered by a Publisher instead of a fixed duration
+public final <U> Mono<T> timeout(Publisher<U> firstTimeout)
+public final <U> Mono<T> timeout(Publisher<U> firstTimeout, Mono<? extends T> fallback)
+
+// Delay the element emission by a fixed Duration
+public final Mono<T> delayElement(Duration delay)
+public final Mono<T> delayElement(Duration delay, Scheduler timer)
+
+// Delay subscription to the source
+public final Mono<T> delaySubscription(Duration delay)
+```
+
+---
+
+## Threading and scheduling
+
+```java
+// Switch downstream execution to a Scheduler
+public final Mono<T> publishOn(Scheduler scheduler)
+
+// Switch the subscription (upstream request) to a Scheduler
+public final Mono<T> subscribeOn(Scheduler scheduler)
+```
+
+---
+
+## Caching
+
+```java
+// Cache the Mono's result indefinitely and replay it to future subscribers
+public final Mono<T> cache()
+
+// Cache with a TTL (re-subscribed after expiry)
+public final Mono<T> cache(Duration ttl)
+public final Mono<T> cache(Duration ttl, Scheduler timer)
+
+// Cache with value-specific and error-specific TTLs
+public final Mono<T> cache(
+    Function<? super T, Duration> ttlForValue,
+    Function<? super Throwable, Duration> ttlForError,
+    Supplier<Duration> ttlForEmpty)
+```
+
+<Tip>
+`cache()` is useful for sharing a single subscription (e.g., a one-time HTTP request) across multiple downstream subscribers. Once the value is available, every new subscriber immediately receives it without triggering a new upstream request.
+</Tip>
+
+---
+
+## Utilities
+
+```java
+// Insert an assembly checkpoint for improved error tracebacks
+public final Mono<T> checkpoint()
+public final Mono<T> checkpoint(String description)
+public final Mono<T> checkpoint(@Nullable String description, boolean forceStackTrace)
+
+// Assign a name (visible in Micrometer metrics and Scannable.name())
+public final Mono<T> name(String name)
+
+// Enable Micrometer metrics
+public final Mono<T> metrics()
+
+// Attach key/value tag for metrics/tracing
+public final Mono<T> tag(String key, String value)
+
+// Log all signals
+public final Mono<T> log()
+public final Mono<T> log(@Nullable String category)
+
+// Side-effect hooks
+public final Mono<T> doOnNext(Consumer<? super T> onNext)
+public final Mono<T> doOnError(Consumer<? super Throwable> onError)
+public final Mono<T> doOnSuccess(Consumer<? super T> onSuccess)
+public final Mono<T> doOnSubscribe(Consumer<? super Subscription> onSubscribe)
+public final Mono<T> doOnCancel(Runnable onCancel)
+public final Mono<T> doFinally(Consumer<SignalType> onFinally)
+```
+
+**Example — full pipeline with observability:**
+
+```java
+Mono.fromCallable(() -> expensiveDbLookup(id))
+    .subscribeOn(Schedulers.boundedElastic())
+    .name("db.lookup")
+    .tag("entity", "user")
+    .metrics()
+    .timeout(Duration.ofSeconds(5))
+    .onErrorResume(TimeoutException.class, e -> Mono.just(User.unknown()))
+    .checkpoint("after-db-lookup")
+    .subscribe(user -> log.info("Found: {}", user));
+```

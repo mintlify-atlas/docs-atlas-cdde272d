@@ -1,0 +1,216 @@
+---
+title: "Mono: reactive publisher for 0–1 element sequences"
+description: "Mono is Reactor's single-value publisher that emits at most one item then completes or errors — ideal for HTTP calls, database lookups, and async operations."
+---
+
+`Mono<T>` is a specialized `Publisher<T>` that emits **at most one element** via `onNext`, then terminates with `onComplete` (with or without a value) — or emits a single `onError` signal. A combination of `onNext` and `onError` is explicitly forbidden by the spec. This cardinality guarantee makes `Mono` the right return type for async operations that produce a single result: HTTP calls, database lookups, cache reads, or any operation modelled as a future value.
+
+Use `Mono<Void>` to represent a no-value async process that only signals completion — equivalent to a reactive `Runnable`.
+
+<Info>
+  `Mono` offers a subset of `Flux` operators, but many operators that combine a `Mono` with another `Publisher` return a `Flux` automatically. For example, `Mono#flatMapMany` returns a `Flux`, while `Mono#then(Mono)` returns another `Mono`.
+</Info>
+
+## Creating a Mono
+
+<Steps>
+  <Step title="Wrap a known value with just()">
+    Emit a single pre-computed value immediately on subscription.
+
+    ```java
+    Mono<String> greeting = Mono.just("Hello, World!");
+    ```
+  </Step>
+
+  <Step title="Represent the absence of a value with empty()">
+    Signal `onComplete` without emitting any element. This is the Mono equivalent of an empty `Optional`.
+
+    ```java
+    Mono<String> nothing = Mono.empty();
+    ```
+  </Step>
+
+  <Step title="Propagate a failure with error()">
+    Signal `onError` immediately on subscription. Useful for transforming validation failures into reactive errors.
+
+    ```java
+    Mono<String> failed = Mono.error(
+        new IllegalArgumentException("id must not be null")
+    );
+    ```
+  </Step>
+
+  <Step title="Defer a blocking call with fromCallable()">
+    Wrap a synchronous, potentially blocking `Callable` so it executes lazily on subscription. Returns an empty `Mono` if the callable returns `null`.
+
+    ```java
+    Mono<String> lazy = Mono.fromCallable(() -> expensiveBlockingLookup());
+    ```
+
+    <Warning>
+      Always pair `fromCallable()` with `subscribeOn(Schedulers.boundedElastic())` so the blocking call executes on a thread pool designed for blocking work, not on the event-loop thread.
+    </Warning>
+  </Step>
+
+  <Step title="Adapt a CompletionStage with fromCompletionStage()">
+    Bridge Java's `CompletionStage` / `CompletableFuture` world into Reactor.
+
+    ```java
+    CompletableFuture<User> future = userService.fetchAsync(userId);
+    Mono<User> mono = Mono.fromCompletionStage(future);
+    ```
+  </Step>
+
+  <Step title="Re-evaluate on each subscription with defer()">
+    Evaluate a `Supplier<Mono>` separately for every subscriber. This ensures fresh state — for example, a new timestamp or a freshly created future — per subscription.
+
+    ```java
+    Mono<Long> timestamp = Mono.defer(
+        () -> Mono.just(System.currentTimeMillis())
+    );
+    ```
+  </Step>
+</Steps>
+
+## Subscribing
+
+Like `Flux`, a `Mono` is cold: the pipeline only executes when `subscribe()` is called. Use the lambda overloads to react to the `onNext`, `onError`, and `onComplete` signals.
+
+<CodeGroup>
+
+```java onNext only
+Mono.just(42)
+    .subscribe(value -> System.out.println("got: " + value));
+```
+
+```java onNext and onError
+Mono.fromCallable(() -> riskyOperation())
+    .subscribe(
+        value -> System.out.println("result: " + value),
+        error -> System.err.println("failed: " + error.getMessage())
+    );
+```
+
+```java onNext, onError, and onComplete
+Mono.just("done")
+    .subscribe(
+        value    -> System.out.println("value: " + value),
+        error    -> System.err.println("error: " + error.getMessage()),
+        ()       -> System.out.println("completed")
+    );
+```
+
+</CodeGroup>
+
+## Blocking for a result
+
+In tests or at the outermost boundary of an application (for example, a `main` method), you can block the calling thread until the `Mono` produces its value.
+
+```java
+// Blocks indefinitely until the Mono completes
+String result = Mono.just("reactor").block();
+
+// Blocks with a timeout — throws RuntimeException on timeout
+String bounded = Mono.just("reactor").block(Duration.ofSeconds(5));
+```
+
+<Warning>
+  Never call `block()` inside a reactive pipeline or on an event-loop thread (such as a Netty I/O thread). This causes a deadlock. `block()` is only appropriate at the very edge of a reactive application.
+</Warning>
+
+## Common operators
+
+<CardGroup cols={2}>
+  <Card title="map" icon="arrow-right-arrow-left">
+    Synchronously transform the value if present.
+
+    ```java
+    Mono.just("hello")
+        .map(String::toUpperCase)
+        // emits "HELLO"
+        .subscribe(System.out::println);
+    ```
+  </Card>
+
+  <Card title="flatMap" icon="shuffle">
+    Transform the value into another `Mono` and unwrap it. Useful for chaining async calls.
+
+    ```java
+    Mono.just(userId)
+        .flatMap(id -> userRepository.findById(id))
+        .subscribe(user -> System.out.println(user.getName()));
+    ```
+  </Card>
+
+  <Card title="zip" icon="layer-group">
+    Combine up to eight `Mono` sources and emit the results together as a `Tuple` when all complete.
+
+    ```java
+    Mono<String>  nameMono    = fetchName(userId);
+    Mono<Integer> scoreMono   = fetchScore(userId);
+
+    Mono.zip(nameMono, scoreMono)
+        .subscribe(tuple ->
+            System.out.println(tuple.getT1() + ": " + tuple.getT2())
+        );
+    ```
+  </Card>
+
+  <Card title="timeout" icon="clock">
+    Error with a `TimeoutException` if the `Mono` does not produce a value within the given duration.
+
+    ```java
+    Mono.fromCallable(() -> slowRemoteCall())
+        .timeout(Duration.ofSeconds(3))
+        .subscribe(
+            value -> System.out.println("ok: " + value),
+            error -> System.err.println("timed out")
+        );
+    ```
+  </Card>
+
+  <Card title="cache" icon="database">
+    Replay the result to all subscribers without re-executing the upstream. Useful for sharing expensive calls across multiple consumers.
+
+    ```java
+    Mono<Config> config = Mono.fromCallable(() -> loadConfig())
+        .cache();
+
+    // Both subscribers receive the same cached result
+    config.subscribe(c -> System.out.println("sub1: " + c));
+    config.subscribe(c -> System.out.println("sub2: " + c));
+    ```
+  </Card>
+
+  <Card title="defaultIfEmpty" icon="circle-question">
+    Emit a fallback value when the upstream `Mono` completes empty.
+
+    ```java
+    Mono.empty()
+        .defaultIfEmpty("fallback")
+        .subscribe(System.out::println); // prints "fallback"
+    ```
+  </Card>
+</CardGroup>
+
+## Combining multiple Mono sources
+
+`Mono.zip()` subscribes to all sources eagerly and emits a `Tuple` only when every source has produced its value. This is the idiomatic way to fan out async work and collect results.
+
+```java
+Mono<User>    userMono    = userService.getUser(userId);
+Mono<Account> accountMono = accountService.getAccount(userId);
+Mono<List<Order>> ordersMono = orderService.getRecentOrders(userId);
+
+Mono.zip(userMono, accountMono, ordersMono)
+    .map(tuple -> new UserProfile(
+        tuple.getT1(),   // User
+        tuple.getT2(),   // Account
+        tuple.getT3()    // List<Order>
+    ))
+    .subscribe(profile -> renderPage(profile));
+```
+
+<Tip>
+  If one of the zipped `Mono` sources can error and you want the other sources to still complete before the error is propagated, use `Mono.zipDelayError()` instead.
+</Tip>

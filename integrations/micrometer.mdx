@@ -1,0 +1,175 @@
+---
+title: "Metrics and observability with Micrometer integration"
+description: "Instrument Reactor pipelines and schedulers with Micrometer using the reactor-core-micrometer module for metrics, timers, and distributed tracing."
+---
+
+The `reactor-core-micrometer` module provides first-class Micrometer integration for Project Reactor, introduced in the `2022.0` BOM release. It gives you explicit control over which `MeterRegistry` or `ObservationRegistry` receives data, so there is no hidden dependency on a global registry. You can instrument any `Flux` or `Mono` pipeline and any `Scheduler` with a handful of operators and factory methods.
+
+## Adding the dependency
+
+`reactor-core-micrometer` is published under the same group as Reactor Core and is managed by the Reactor BOM.
+
+<CodeGroup>
+
+```groovy build.gradle
+implementation platform('io.projectreactor:reactor-bom:2024.0.x')
+implementation 'io.projectreactor:reactor-core-micrometer'
+```
+
+```xml pom.xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>io.projectreactor</groupId>
+      <artifactId>reactor-bom</artifactId>
+      <version>2024.0.x</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+
+<dependencies>
+  <dependency>
+    <groupId>io.projectreactor</groupId>
+    <artifactId>reactor-core-micrometer</artifactId>
+  </dependency>
+</dependencies>
+```
+
+</CodeGroup>
+
+<Note>
+Before `reactor-core-micrometer` was introduced, `Flux` and `Mono` had a legacy `metrics()` operator that was a no-op when Micrometer was absent from the classpath. That operator was removed in Reactor Core 3.5. Use `tap(Micrometer.metrics(registry))` instead.
+</Note>
+
+## Publisher metrics
+
+Use the `tap` operator together with `Micrometer.metrics(MeterRegistry)` to record signals at a specific point in a reactive pipeline.
+
+```java
+MeterRegistry registry = new SimpleMeterRegistry();
+
+Flux<Event> instrumentedFlux = listenToEvents()
+    .name("events")                              // prefix for all meters
+    .tag("source", "kafka")                      // custom tag on all meters
+    .tap(Micrometer.metrics(registry));          // install the listener
+```
+
+The `name` operator sets the prefix used for every meter produced by the listener. Without it, meters fall back to the `"reactor"` prefix.
+
+### Meters emitted
+
+The following meters are registered for each instrumented sequence. Replace `{name}` with the value passed to `.name(...)` or `"reactor"` if none was set.
+
+| Meter | Type | Description |
+|---|---|---|
+| `{name}.subscribed` | Counter | Increments each time a `Subscriber` subscribes. Counts re-subscriptions caused by `retry()` or `repeat()`. |
+| `{name}.onNext.delay` | Timer (ns) | Time elapsed between consecutive `onNext` signals, or between `onSubscribe` and the first `onNext`. |
+| `{name}.requested` | Distribution summary | Total demand requested by all subscribers, tracked until at least one requests an unbounded amount. |
+| `{name}.flow.duration` | Distribution summary | Time from subscription to termination. Tagged with `status`: `completed`, `completedEmpty`, `error`, or `cancelled`. |
+| `{name}.malformed.source` | Counter | Counts protocol violations, such as an `onNext` arriving after `onComplete`. |
+
+All meters carry a `type` tag whose value is either `"Flux"` or `"Mono"`.
+
+### Adding custom tags
+
+Call `.tag(key, value)` before `.tap(...)` to attach additional tags to every meter:
+
+```java
+Flux<Order> orders = fetchOrders()
+    .name("orders")
+    .tag("region", "eu-west-1")
+    .tag("tier", "premium")
+    .tap(Micrometer.metrics(registry));
+```
+
+<Warning>
+Some monitoring backends, such as Prometheus, require that every meter with a given name always carries the same set of tag keys. When mixing named and unnamed sequences, or sequences with different custom tags, use `.name(...)` consistently so you are not inadvertently mixing tag sets.
+</Warning>
+
+## Micrometer Observation
+
+`Micrometer.observation(ObservationRegistry)` instruments the entire lifecycle of a sequence as a single Micrometer `Observation`. Depending on your runtime classpath, this can produce timers, distributed trace spans, log correlation, or any combination supported by your Micrometer backend.
+
+```java
+ObservationRegistry observationRegistry = ObservationRegistry.create();
+
+Flux<Event> observed = listenToEvents()
+    .name("events")
+    .tap(Micrometer.observation(observationRegistry));
+```
+
+The observation is named after the value passed to `.name(...)`. Without a name, it defaults to `"reactor.observation"`. Observations carry two low-cardinality key-values:
+
+- `reactor.type` — `"Flux"` or `"Mono"`
+- `reactor.status` — `completed`, `completedEmpty`, `error`, or `cancelled`
+
+When the sequence ends with an error, the exception is also recorded on the observation.
+
+<Note>
+`Micrometer.observation()` and `Micrometer.metrics()` cover different scopes. `observation()` wraps the entire reactive chain and is suited for tracing. `metrics()` records individual signal events within the chain and is suited for throughput and latency dashboards. You can use both in the same pipeline at different stages.
+</Note>
+
+### Custom observation supplier
+
+For full control over the `Observation` object, supply your own factory function:
+
+```java
+listenToEvents()
+    .name("events")
+    .tap(Micrometer.observation(
+        observationRegistry,
+        registry -> Observation.createNotStarted(
+            myObservationConvention,
+            myContextSupplier,
+            registry)))
+    .subscribe();
+```
+
+## Scheduler metrics
+
+Every asynchronous operation in Reactor runs through a `Scheduler`. Wrap any scheduler with `Micrometer.timedScheduler(...)` to instrument its task execution:
+
+```java
+Scheduler original = Schedulers.newParallel("worker", 4);
+
+Scheduler timed = Micrometer.timedScheduler(
+    original,                          // scheduler to wrap
+    meterRegistry,                     // registry to publish into
+    "app.worker",                      // meter name prefix
+    Tags.of("environment", "prod")     // optional extra tags
+);
+```
+
+<Note>
+Only tasks submitted through the wrapper instance are instrumented. Tasks submitted directly to `original` are not counted. When wrapping a shared scheduler such as `Schedulers.parallel()`, prefer wrapping at a single call site.
+</Note>
+
+### Scheduler meters
+
+| Meter | Type | Description |
+|---|---|---|
+| `{prefix}.scheduler.tasks.submitted` | Counter | Tasks submitted, tagged by `submission.type`: `direct`, `delayed`, `periodic_initial`, `periodic_iteration`. |
+| `{prefix}.scheduler.tasks.active` | LongTaskTimer | Tasks currently executing. |
+| `{prefix}.scheduler.tasks.completed` | Timer | Tasks that finished execution. |
+| `{prefix}.scheduler.tasks.pending` | LongTaskTimer | Immediate tasks queued because the scheduler was at capacity. |
+
+## Context propagation
+
+When `io.micrometer:context-propagation` is on the classpath, `Micrometer.observation()` automatically propagates thread-local state (such as trace context) around subscription events. Enable automatic propagation globally with:
+
+```java
+Hooks.enableAutomaticContextPropagation();
+```
+
+With this hook active, Reactor's context bridges Micrometer's `ObservationThreadLocalAccessor`, so trace spans created inside a pipeline are correctly parented even when work crosses thread boundaries via `publishOn` or `subscribeOn`.
+
+<CardGroup cols={2}>
+  <Card title="Schedulers & Threading" icon="microchip" href="/schedulers/overview">
+    Understand how Reactor's Schedulers control threading and how to combine them with metrics.
+  </Card>
+  <Card title="Context propagation" icon="share-nodes" href="/schedulers/context-propagation">
+    Learn how Reactor Context and Micrometer Context Propagation work together.
+  </Card>
+</CardGroup>

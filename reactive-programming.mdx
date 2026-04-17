@@ -1,0 +1,211 @@
+---
+title: "Reactive programming concepts for Reactor"
+description: "Learn the core ideas behind reactive programming: blocking vs. non-blocking I/O, the Reactive Streams spec, backpressure, and cold vs. hot publishers."
+---
+
+Reactor is an implementation of the reactive programming paradigm: an asynchronous programming model concerned with data streams and the propagation of change. Rather than describing exact control flow imperatively, reactive code expresses the logic of a computation — what to do with each element as it arrives — and leaves the scheduling and demand management to the library. Understanding a handful of foundational concepts makes it much easier to write correct, efficient Reactor pipelines.
+
+## Why blocking is wasteful
+
+Modern server applications routinely handle thousands of concurrent requests. Traditional Java code uses blocking I/O: a thread is assigned to each request, and that thread blocks — doing nothing — while waiting for a database response, a remote API call, or a file read to complete.
+
+This is expensive. Threads consume memory (the default JVM thread stack is 512 KB–1 MB), and context-switching between many idle threads adds CPU overhead. Scaling by adding threads works up to a point, then introduces contention and instability.
+
+```java
+// Blocking — the calling thread sits idle waiting for the query to return
+User user = userRepository.findById(id);       // blocks here
+Order order = orderRepository.findByUser(user); // blocks here
+sendConfirmationEmail(user, order);             // blocks here
+```
+
+The reactive alternative keeps threads busy with real work: when a computation is waiting on I/O, the thread is released and reused for other requests. The result arrives as a signal, and processing resumes.
+
+```java
+// Non-blocking — no thread is held while I/O is in flight
+userRepository.findById(id)                       // returns Mono<User>
+    .flatMap(user -> orderRepository.findByUser(user)
+        .map(order -> Tuples.of(user, order)))
+    .flatMap(tuple -> sendConfirmationEmail(tuple.getT1(), tuple.getT2()))
+    .subscribe();
+```
+
+<Note>
+Callbacks and `Future`/`CompletableFuture` are two earlier approaches to non-blocking code on the JVM. Both have significant limitations: callbacks lead to deeply nested, hard-to-maintain code ("callback hell"), while `CompletableFuture` lacks support for multiple values and has awkward error handling. Reactive streams solve both problems.
+</Note>
+
+## The Reactive Streams specification
+
+The [Reactive Streams specification](https://www.reactive-streams.org/) is a vendor-neutral standard for asynchronous stream processing with non-blocking backpressure on the JVM. It defines four interfaces:
+
+| Interface | Role |
+|-----------|------|
+| `Publisher<T>` | Produces a sequence of elements and pushes them to a `Subscriber` on demand. |
+| `Subscriber<T>` | Consumes elements. Receives `onSubscribe`, `onNext`, `onError`, and `onComplete` signals. |
+| `Subscription` | The link between a `Publisher` and a `Subscriber`. Used by the `Subscriber` to request elements or cancel. |
+| `Processor<T, R>` | Acts as both a `Subscriber` and a `Publisher` — it receives elements and re-publishes transformed ones. |
+
+The full signal lifecycle for a reactive sequence looks like this:
+
+```
+onSubscribe → onNext* → (onError | onComplete)
+```
+
+A `Publisher` calls `onSubscribe` once, then zero or more `onNext` calls, and finally either `onComplete` (successful finish) or `onError` (failure). Both `onError` and `onComplete` terminate the sequence — no further signals are sent.
+
+<Info>
+The Reactive Streams interfaces were incorporated into the Java 9 standard library as `java.util.concurrent.Flow`. Reactor provides adapters so you can convert between `org.reactivestreams.Publisher` and `java.util.concurrent.Flow.Publisher` without loss of semantics.
+</Info>
+
+In Reactor, `Flux<T>` and `Mono<T>` are both `Publisher` implementations. You rarely implement `Subscriber` directly; instead, you pass lambdas to `subscribe()` and let Reactor wire everything up.
+
+## Nothing happens until you subscribe
+
+A Reactor pipeline is a lazy description of a computation. Operators like `map`, `filter`, and `flatMap` do not execute immediately — they build up an operator chain. Execution begins only when `subscribe()` is called.
+
+```java
+// This chain is built but does NOT execute yet
+Flux<String> pipeline = Flux.range(1, 5)
+    .map(i -> "item-" + i)
+    .filter(s -> !s.endsWith("3"));
+
+// Execution starts here
+pipeline.subscribe(System.out::println);
+```
+
+This laziness makes pipelines reusable and safe to share: each call to `subscribe()` starts a fresh execution from the source.
+
+## Backpressure
+
+Backpressure is the mechanism by which a `Subscriber` tells a `Publisher` how many elements it is ready to process. Without backpressure, a fast producer can overwhelm a slow consumer, causing unbounded buffering or out-of-memory errors.
+
+The `Subscription.request(n)` method is the core of backpressure: a `Subscriber` calls `request(n)` to signal that it can handle `n` more elements. The `Publisher` must not emit more than the requested amount.
+
+```java
+Flux.range(1, 1_000_000)
+    .onBackpressureBuffer(100)   // buffer at most 100 unprocessed items
+    .subscribe(new BaseSubscriber<Integer>() {
+        @Override
+        protected void hookOnSubscribe(Subscription subscription) {
+            request(10); // ask for 10 elements to start
+        }
+
+        @Override
+        protected void hookOnNext(Integer value) {
+            System.out.println("Processing: " + value);
+            request(1); // ask for one more after each element
+        }
+    });
+```
+
+<Note>
+Most of the time you do not manage `request` calls manually. Operators like `flatMap`, `buffer`, and `publishOn` handle demand internally. The `subscribe(Consumer)` overload requests `Long.MAX_VALUE` by default, meaning "send everything as fast as you can." Use `BaseSubscriber` or operators like `onBackpressureBuffer` and `onBackpressureDrop` when you need explicit flow control.
+</Note>
+
+Backpressure transforms the pure push model into a **push-pull hybrid**: the `Subscriber` pulls at a rate it can sustain, and the `Publisher` pushes elements only when demand exists.
+
+## Cold vs. hot publishers
+
+Reactor (and the broader Rx family) distinguishes two categories of publishers based on how they behave with respect to subscribers.
+
+### Cold publishers
+
+A cold publisher starts a fresh sequence for each new `Subscriber`. Every subscriber sees the full sequence from the beginning, independent of when they subscribed.
+
+```java
+// Mono.fromCallable is cold: the HTTP call is made once per subscription
+Mono<String> httpResponse = Mono.fromCallable(() -> httpClient.get("/api/data"));
+
+httpResponse.subscribe(r -> System.out.println("Subscriber 1: " + r));
+httpResponse.subscribe(r -> System.out.println("Subscriber 2: " + r));
+// Two separate HTTP calls are made
+```
+
+`Flux.just(...)`, `Flux.fromIterable(...)`, and `Mono.fromCallable(...)` are all cold by default.
+
+### Hot publishers
+
+A hot publisher emits regardless of whether there are subscribers. Late subscribers receive only elements emitted after they subscribed; they miss anything that came before.
+
+```java
+// Sinks.Many is a hot source — emit whenever you want
+Sinks.Many<String> sink = Sinks.many().multicast().onBackpressureBuffer();
+Flux<String> hotFlux = sink.asFlux();
+
+hotFlux.subscribe(s -> System.out.println("Subscriber A: " + s));
+
+sink.tryEmitNext("first");   // Subscriber A receives "first"
+
+hotFlux.subscribe(s -> System.out.println("Subscriber B: " + s));
+
+sink.tryEmitNext("second");  // Both A and B receive "second"
+// Subscriber B never sees "first"
+```
+
+<Tip>
+A cold `Flux` can be turned into a hot one using `publish()` followed by `connect()` or `autoConnect()`. This multicasts a single upstream subscription to many downstream subscribers — useful for sharing expensive sources like database queries or network connections.
+</Tip>
+
+## Composability and the assembly-line analogy
+
+One of Reactor's core design goals is composability: the ability to chain multiple asynchronous operations into a single readable pipeline, reuse intermediate chains, and reason about the whole flow as one unit.
+
+Think of a reactive pipeline as an assembly line. The raw material enters from the source (the `Publisher`) and moves through a series of workstations (operators), each transforming or filtering the stream, until the finished product reaches the consumer (`Subscriber`). If one workstation falls behind, it signals upstream to slow down — that is backpressure in practice.
+
+The contrasting callback-hell style makes the same logic look like this:
+
+```java
+// Deeply nested callbacks — hard to read, hard to maintain
+userService.getFavorites(userId, new Callback<List<String>>() {
+    public void onSuccess(List<String> ids) {
+        if (ids.isEmpty()) {
+            suggestionService.getSuggestions(new Callback<List<Favorite>>() {
+                public void onSuccess(List<Favorite> suggestions) {
+                    UiUtils.submitOnUiThread(() ->
+                        suggestions.stream().limit(5).forEach(uiList::show));
+                }
+                public void onError(Throwable e) { UiUtils.errorPopup(e); }
+            });
+        } else {
+            ids.stream().limit(5).forEach(id ->
+                favoriteService.getDetails(id, new Callback<Favorite>() {
+                    public void onSuccess(Favorite f) {
+                        UiUtils.submitOnUiThread(() -> uiList.show(f));
+                    }
+                    public void onError(Throwable e) { UiUtils.errorPopup(e); }
+                }));
+        }
+    }
+    public void onError(Throwable e) { UiUtils.errorPopup(e); }
+});
+```
+
+The same logic expressed reactively:
+
+```java
+// Flat, readable pipeline — each step is one line
+userService.getFavorites(userId)
+    .flatMap(favoriteService::getDetails)
+    .switchIfEmpty(suggestionService.getSuggestions())
+    .take(5)
+    .publishOn(UiUtils.uiThreadScheduler())
+    .subscribe(uiList::show, UiUtils::errorPopup);
+```
+
+Error handling, fallback strategies, and thread switching are all expressed inline as operators, without nesting.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Add Reactor to your project and run your first pipeline in minutes.
+  </Card>
+  <Card title="Flux" icon="list" href="/core/flux">
+    Explore Flux — the multi-element publisher — and its operator catalogue.
+  </Card>
+  <Card title="Backpressure operators" icon="gauge-high" href="/operators/backpressure">
+    Learn how to control demand with buffer, drop, and custom strategies.
+  </Card>
+  <Card title="Testing with StepVerifier" icon="flask" href="/testing/step-verifier">
+    Write deterministic tests for reactive pipelines using virtual time.
+  </Card>
+</CardGroup>

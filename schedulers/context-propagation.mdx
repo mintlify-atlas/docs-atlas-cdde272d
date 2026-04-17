@@ -1,0 +1,228 @@
+---
+title: "Context propagation across reactive chains"
+description: "Learn how Reactor's immutable Context object replaces ThreadLocal for passing security tokens, trace IDs, and other contextual data through reactive pipelines."
+---
+
+In imperative code it is common to use `ThreadLocal` to carry orthogonal data — such as a security principal, a trace ID, or an MDC correlation key — without threading it explicitly through every method signature. Reactive code breaks this assumption: a single logical operation can hop across many threads, and the same thread can interleave work from many independent pipelines. `ThreadLocal` values disappear at thread boundaries, making them unreliable in reactive chains. Reactor's `Context` is the solution: an immutable, per-subscription key-value store that travels with the pipeline regardless of which thread is running.
+
+## Why ThreadLocal fails in reactive code
+
+Consider a `Flux` that uses `publishOn` to switch threads mid-chain. A value written to a `ThreadLocal` on the subscribing thread is invisible on the scheduler thread that runs the downstream operators. If the pipeline fans out (via `flatMap`) or merges multiple sources, the situation becomes even harder to reason about — each inner sequence may run on a different thread, and none of them shares the original `ThreadLocal` state.
+
+The workaround of carrying context as part of your data (e.g. `Tuple2<T, Context>`) technically works but leaks the concern into every method and Flux signature. `Context` provides a clean separation: contextual data travels alongside the reactive subscription, not alongside the data itself.
+
+## The Context API
+
+`Context` is an immutable key-value store. Every write operation returns a **new** `Context` instance; the original is unchanged. Keys and values are of type `Object`, so a single `Context` can hold values from multiple libraries.
+
+For read-only access, Reactor exposes `ContextView` — a superinterface that omits write methods. All operator callbacks that surface the context use `ContextView` to prevent accidental mutations at runtime.
+
+```java
+// Create a Context with static factory methods
+Context ctx1 = Context.of("traceId", "abc-123");
+Context ctx2 = Context.of("traceId", "abc-123", "userId", 42);
+Context empty = Context.empty();
+
+// Write — returns a new Context, original unchanged
+Context ctx3 = ctx1.put("userId", 42);
+Context ctx4 = ctx3.delete("traceId");
+
+// Merge two contexts into one
+Context merged = ctx1.putAll(ctx2.readOnly()); // putAll takes a ContextView
+```
+
+### Reading from a ContextView
+
+```java
+ContextView view = ...; // obtained from a reactor operator callback
+
+// Throws NoSuchElementException if key absent
+String traceId = view.get("traceId");
+
+// Safe alternatives
+String traceId2 = view.getOrDefault("traceId", "none");
+Optional<String> traceId3 = view.getOrEmpty("traceId");
+
+// Presence check
+boolean hasTenant = view.hasKey("tenantId");
+
+// Type-safe lookup by class key
+MyConfig config = view.get(MyConfig.class);
+```
+
+## Writing to the Context
+
+Context can only be populated at **subscription time**, using the `contextWrite` operator. Place it at the end of your chain (near the subscriber) so it is visible to all upstream operators.
+
+```java
+String key = "message";
+
+Mono<String> r = Mono.just("Hello")
+    .flatMap(s -> Mono.deferContextual(ctx ->
+        Mono.just(s + " " + ctx.get(key))))
+    .contextWrite(ctx -> ctx.put(key, "World")); // (1)
+```
+
+1. `contextWrite` is the last operator in assembly order but the first to execute at subscription time, because subscriptions propagate from bottom (subscriber) to top (source).
+
+<Note>
+  Context flows **upstream** — from the subscriber toward the source. An operator can only see context written **below** it in the chain (i.e., closer to the subscriber). Writing context above a read site makes the key invisible to that read.
+</Note>
+
+### Writing is additive, not destructive
+
+`contextWrite` merges the new entries into the existing downstream context using `putAll`. Earlier downstream writes take precedence:
+
+```java
+String key = "message";
+
+Mono<String> r = Mono
+    .deferContextual(ctx -> Mono.just("Hello " + ctx.get(key)))
+    .contextWrite(ctx -> ctx.put(key, "Reactor"))  // (1) second write
+    .contextWrite(ctx -> ctx.put(key, "World"));   // (2) first write (closer to subscriber)
+
+// Emits "Hello Reactor" — the operator sees the value nearest to it
+```
+
+The `deferContextual` at the top sees `"Reactor"` because that `contextWrite` is directly beneath it. `"World"` was the first write but is overridden by the second as the subscription signal travels upward.
+
+## Reading from the Context
+
+### At the source: deferContextual
+
+Use `Mono.deferContextual` or `Flux.deferContextual` when you need to consult the context to construct the reactive source itself:
+
+```java
+Mono<String> response = Mono.deferContextual(ctx -> {
+    String traceId = ctx.getOrDefault("traceId", "none");
+    return callRemoteService(traceId);
+});
+```
+
+### Mid-chain: transformDeferredContextual
+
+Use `transformDeferredContextual` to access the context inside an existing chain without creating an entirely new source:
+
+```java
+Flux<String> result = Flux.range(1, 5)
+    .transformDeferredContextual((flux, ctx) -> {
+        String tenant = ctx.getOrDefault("tenantId", "default");
+        return flux.map(i -> "[" + tenant + "] item-" + i);
+    })
+    .contextWrite(ctx -> ctx.put("tenantId", "acme"));
+```
+
+### Inside flatMap: Mono.deferContextual
+
+When composing inner sequences inside `flatMap`, pass the context explicitly:
+
+```java
+Flux<String> processed = Flux.just("a", "b", "c")
+    .flatMap(value ->
+        Mono.deferContextual(ctx ->
+            doSomethingAsync(value, ctx.get("traceId"))
+        )
+    )
+    .contextWrite(ctx -> ctx.put("traceId", "xyz-789"));
+```
+
+<Tip>
+  `contextWrite` inside a `flatMap` only affects that inner sequence — it does not leak back into the main chain. This isolation is intentional and mirrors the immutability guarantee.
+</Tip>
+
+## Real use case: passing a correlation ID
+
+A common pattern is to write a correlation ID at the edge of the application (e.g. in an HTTP filter) and read it deep inside library code to attach it to outbound requests or log entries.
+
+```java
+static final String HTTP_CORRELATION_ID = "reactive.http.library.correlationId";
+
+// Library code: reads the correlation ID from Context
+Mono<Tuple2<Integer, String>> doPut(String url, Mono<String> data) {
+    Mono<Tuple2<String, Optional<Object>>> dataAndContext =
+        data.zipWith(Mono.deferContextual(ctx ->
+            Mono.just(ctx.getOrEmpty(HTTP_CORRELATION_ID)))
+        );
+
+    return dataAndContext.<String>handle((dac, sink) -> {
+        if (dac.getT2().isPresent()) {
+            sink.next("PUT <" + dac.getT1() + "> sent to " + url
+                + " with X-Correlation-ID = " + dac.getT2().get());
+        } else {
+            sink.next("PUT <" + dac.getT1() + "> sent to " + url);
+        }
+        sink.complete();
+    }).map(msg -> Tuples.of(200, msg));
+}
+
+// Application code: writes the correlation ID
+doPut("www.example.com", Mono.just("Walter"))
+    .contextWrite(Context.of(HTTP_CORRELATION_ID, "2-j3r9afaf92j-afkaf"))
+    .subscribe();
+```
+
+The library never sees a `ThreadLocal` — it reads from `Context` using `deferContextual`. The application attaches the correlation ID at subscription time via `contextWrite`. The two layers are cleanly separated.
+
+## Bridging Context and ThreadLocal
+
+Since Reactor 3.5.0, Reactor Core integrates with the [Micrometer Context Propagation](https://github.com/micrometer-metrics/context-propagation) SPI (`io.micrometer:context-propagation`). This library defines `ThreadLocalAccessor` — a contract that knows how to capture and restore a specific `ThreadLocal` variable. When registered, Reactor can automatically bridge between `Context` entries and their corresponding `ThreadLocal` slots.
+
+<Steps>
+  <Step title="Add the dependency">
+    Include `io.micrometer:context-propagation` on the classpath alongside `reactor-core`. No additional configuration is required — `ReactorContextAccessor` is loaded automatically via `ServiceLoader`.
+  </Step>
+  <Step title="Write context with contextWrite">
+    If the `ThreadLocal` value is not present at subscription time, store it in the `Context` directly:
+
+    ```java
+    // TL is registered with Context-Propagation under key TLKEY
+    static final ThreadLocal<String> TL = new ThreadLocal<>();
+
+    Mono.deferContextual(ctx ->
+        Mono.delay(Duration.ofSeconds(1))
+            .map(v -> "ctx=" + ctx.getOrDefault(TLKEY, "not found")))
+    .contextWrite(ctx -> ctx.put(TLKEY, "HELLO"))
+    .block();
+    // default mode → ctx=HELLO, TL is null on the delay thread
+    // automatic mode → ctx=HELLO, TL is also restored to "HELLO"
+    ```
+  </Step>
+  <Step title="Capture existing ThreadLocals with contextCapture">
+    If the `ThreadLocal` is already set on the subscribing thread, use `contextCapture()` to snapshot it into the `Context`:
+
+    ```java
+    TL.set("HELLO"); // set on the subscribing thread
+
+    Mono.delay(Duration.ofSeconds(1))
+        .map(v -> "TL=" + TL.get())  // would be null without capture
+        .contextCapture()            // snapshots TL into Context
+        .block();
+    // default mode → returns "TL=null" (capture stores it, but only handle/tap restore it)
+    // automatic mode → returns "TL=HELLO"
+    ```
+  </Step>
+  <Step title="Enable automatic mode (optional)">
+    The **automatic** mode restores `ThreadLocal` state across **all** operator boundaries, not just `handle` and `tap`:
+
+    ```java
+    // Call once at application startup, before any subscriptions
+    Hooks.enableAutomaticContextPropagation();
+    ```
+
+    In automatic mode, blocking operators (`block()`, `blockFirst()`, etc.) also perform `contextCapture` transparently, so the explicit `contextCapture()` call can often be omitted.
+  </Step>
+</Steps>
+
+<Warning>
+  Automatic mode has a performance cost. `ThreadLocal` restoration runs around every operator boundary. Measure the impact under realistic load before enabling it in production. If you only need context for logging or tracing in a few specific operators, the **default** (limited) mode — which restores `ThreadLocal` state only in `handle` and `tap` — is the lower-overhead choice.
+</Warning>
+
+### Default mode vs automatic mode
+
+| Feature | Default mode | Automatic mode |
+|---|---|---|
+| `ThreadLocal` restored in `handle` and `tap` | Yes | Yes |
+| `ThreadLocal` restored across all operators | No | Yes |
+| `contextCapture` needed before `block()` | Yes | No (transparent) |
+| Performance overhead | Lower | Higher |
+| Activation | On by default | `Hooks.enableAutomaticContextPropagation()` |

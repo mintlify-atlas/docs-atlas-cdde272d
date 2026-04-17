@@ -1,0 +1,307 @@
+---
+title: "Context and ContextView API reference"
+description: "API reference for Reactor's immutable Context and read-only ContextView: creating, reading, writing, and propagating metadata through reactive pipelines."
+---
+
+`Context` is an immutable, thread-safe key/value store that travels *upstream* through a reactive pipeline — the opposite direction to data flow. It is designed for orthogonal, cross-cutting concerns such as distributed tracing identifiers, security tokens, and request-scoped metadata. Because it is immutable, every mutative operation returns a new `Context` instance rather than modifying the current one. `ContextView` is the read-only subset of the same API; operators that only need to read context accept a `ContextView` to make the intent explicit.
+
+<Info>
+Context entries are optimized for low cardinality (up to 5 key/value pairs use compact field-based implementations). Beyond five entries, a copy-on-write `Map`-backed implementation is used automatically.
+</Info>
+
+---
+
+## `Context` interface
+
+`Context` extends `ContextView` and adds the write API. All instances are immutable; write methods return a new `Context`.
+
+### Static factory methods
+
+#### `Context.empty()`
+
+```java
+static Context empty()
+```
+
+Returns a singleton empty `Context`. Use this as a starting point when you need to build a context programmatically.
+
+#### `Context.of(Object key, Object value)` — up to 5 pairs
+
+```java
+static Context of(Object key, Object value)
+
+static Context of(Object key1, Object value1,
+                  Object key2, Object value2)
+
+static Context of(Object key1, Object value1,
+                  Object key2, Object value2,
+                  Object key3, Object value3)
+
+static Context of(Object key1, Object value1,
+                  Object key2, Object value2,
+                  Object key3, Object value3,
+                  Object key4, Object value4)
+
+static Context of(Object key1, Object value1,
+                  Object key2, Object value2,
+                  Object key3, Object value3,
+                  Object key4, Object value4,
+                  Object key5, Object value5)
+```
+
+Creates a pre-initialized `Context` with one to five key/value pairs. Throws `NullPointerException` if any key or value is `null`.
+
+#### `Context.of(Map<?, ?> map)`
+
+```java
+static Context of(Map<?, ?> map)
+```
+
+Creates a `Context` from a `Map`. For maps with five or fewer entries, a compact field-based implementation is used. All keys and values must be non-null.
+
+#### `Context.of(ContextView contextView)`
+
+```java
+static Context of(ContextView contextView)
+```
+
+Converts or casts a `ContextView` to a writable `Context`. If the view is already a `Context`, the same instance is returned.
+
+### Write methods
+
+#### `put(Object key, Object value)`
+
+```java
+Context put(Object key, Object value)
+```
+
+Returns a new `Context` containing all existing entries plus the given pair. If `key` already exists, its value is replaced. Both `key` and `value` must be non-null.
+
+#### `putNonNull(Object key, @Nullable Object valueOrNull)`
+
+```java
+default Context putNonNull(Object key, @Nullable Object valueOrNull)
+```
+
+Same as `put`, but silently ignores the operation if `valueOrNull` is `null`. Useful when the value may or may not be present.
+
+#### `putAll(ContextView other)`
+
+```java
+default Context putAll(ContextView other)
+```
+
+Returns a new `Context` merging the entries of this context with those of `other`. If `other` is empty, the same instance is returned.
+
+#### `putAllMap(Map<?, ?> from)`
+
+```java
+default Context putAllMap(Map<?, ?> from)
+```
+
+Returns a new `Context` merging the entries of this context with those of the provided `Map`. If the map is empty, the same instance is returned.
+
+#### `delete(Object key)`
+
+```java
+Context delete(Object key)
+```
+
+Returns a new `Context` that resolves all existing keys except `key`. If `key` is not present, the same instance is returned.
+
+#### `readOnly()`
+
+```java
+default ContextView readOnly()
+```
+
+Returns this context as a `ContextView`, restricting the caller to read-only access.
+
+```java
+Context ctx = Context.of("traceId", "abc-123",
+                          "userId",  "user-42");
+
+// Add an entry
+Context enriched = ctx.put("spanId", "span-99");
+
+// Remove an entry
+Context trimmed = enriched.delete("userId");
+
+// Merge two contexts
+Context base    = Context.of("a", 1);
+Context overlay = Context.of("b", 2);
+Context merged  = base.putAll(overlay);
+```
+
+---
+
+## `ContextView` interface
+
+`ContextView` is the read-only projection of a `Context`. Operators and hooks receive a `ContextView` to prevent accidental mutation inside pipeline stages.
+
+### Read methods
+
+#### `get(Object key)`
+
+```java
+<T> T get(Object key)
+```
+
+Resolves the value for `key`. Throws `NoSuchElementException` if the key is not present. The return type is an unchecked cast for fluent typing convenience.
+
+#### `get(Class<T> key)`
+
+```java
+default <T> T get(Class<T> key)
+```
+
+Resolves a value by its type. Throws `NoSuchElementException` if the key is not present or if the stored value is not an instance of `key`.
+
+#### `getOrDefault(Object key, @Nullable T defaultValue)`
+
+```java
+default <T> @Nullable T getOrDefault(Object key, @Nullable T defaultValue)
+```
+
+Returns the value for `key`, or `defaultValue` if the key is not present.
+
+#### `getOrEmpty(Object key)`
+
+```java
+default <T> Optional<T> getOrEmpty(Object key)
+```
+
+Returns an `Optional` wrapping the value for `key`, or `Optional.empty()` if absent.
+
+#### `hasKey(Object key)`
+
+```java
+boolean hasKey(Object key)
+```
+
+Returns `true` if the context contains an entry for `key`.
+
+#### `isEmpty()`
+
+```java
+default boolean isEmpty()
+```
+
+Returns `true` if the context contains no entries.
+
+#### `size()`
+
+```java
+int size()
+```
+
+Returns the number of key/value pairs in the context.
+
+#### `stream()`
+
+```java
+Stream<Map.Entry<Object, Object>> stream()
+```
+
+Returns a `Stream` of all key/value pairs as `Map.Entry` instances.
+
+#### `forEach(BiConsumer<Object, Object> action)`
+
+```java
+default void forEach(BiConsumer<Object, Object> action)
+```
+
+Iterates over all entries, calling `action` for each. Exceptions thrown by `action` propagate immediately and abort iteration.
+
+```java
+ContextView view = Context.of("traceId", "abc", "userId", "42");
+
+String traceId = view.get("traceId");
+String missing = view.getOrDefault("spanId", "none");
+Optional<String> opt = view.getOrEmpty("userId");
+
+view.forEach((k, v) -> System.out.println(k + " = " + v));
+```
+
+---
+
+## Writing context in a pipeline
+
+Context is written by calling `contextWrite` on a `Flux` or `Mono`. This call must appear **downstream** of the operators that need to read the context, because context flows upstream.
+
+### `contextWrite(Function<Context, Context>)`
+
+```java
+// Mono / Flux
+Mono<String> result = webClient.get()
+    .retrieve()
+    .bodyToMono(String.class)
+    .contextWrite(ctx -> ctx.put("traceId", "abc-123"));
+```
+
+### `contextWrite(ContextView)`
+
+```java
+Context propagated = Context.of("requestId", requestId);
+
+Flux<Data> flux = repository.findAll()
+    .contextWrite(propagated);
+```
+
+<Note>
+`contextWrite` returns a new publisher and does not mutate the original. Place it at the bottom of the chain (closest to the subscriber), not the top.
+</Note>
+
+---
+
+## Reading context in a pipeline
+
+Context is read using deferred operators that receive the ambient `ContextView` at subscription time.
+
+### `Mono.deferContextual(Function<ContextView, Mono<T>>)`
+
+```java
+Mono<String> traceId = Mono.deferContextual(ctx ->
+    Mono.just(ctx.getOrDefault("traceId", "unknown"))
+);
+```
+
+### `Flux.deferContextual(Function<ContextView, Flux<T>>)`
+
+```java
+Flux<String> tags = Flux.deferContextual(ctx -> {
+    String tenant = ctx.get("tenantId");
+    return repository.findTagsForTenant(tenant);
+});
+```
+
+### `transformDeferredContextual(BiFunction<Publisher, ContextView, Publisher>)`
+
+Use `transformDeferredContextual` to apply a conditional transformation that depends on context:
+
+```java
+flux.transformDeferredContextual((upstream, ctx) -> {
+    boolean debug = ctx.getOrDefault("debug", false);
+    return debug ? upstream.log() : upstream;
+});
+```
+
+---
+
+## Complete example
+
+```java
+// Service layer: read context to extract a trace ID
+Mono<String> fetchData() {
+    return Mono.deferContextual(ctx -> {
+        String traceId = ctx.getOrDefault("traceId", "n/a");
+        log.info("Fetching with traceId={}", traceId);
+        return Mono.just("data");
+    });
+}
+
+// Caller: populate context
+fetchData()
+    .contextWrite(Context.of("traceId", "req-999"))
+    .subscribe(System.out::println);
+```

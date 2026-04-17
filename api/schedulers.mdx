@@ -1,0 +1,236 @@
+---
+title: "Schedulers and Scheduler API reference"
+description: "API reference for the Schedulers factory and Scheduler interface: immediate, single, parallel, boundedElastic, custom executors, Worker, and system properties."
+---
+
+Schedulers control *where* asynchronous work runs. Every operator that crosses thread boundaries — `publishOn`, `subscribeOn`, `delayElements`, `timeout`, and many more — accepts a `Scheduler` that determines the thread pool or executor used. The `Schedulers` class is a static factory providing shared and new instances of each built-in flavor, and the `Scheduler` interface defines the contract for scheduling tasks and creating workers.
+
+## Built-in shared schedulers
+
+These factories return **shared, cached** instances. The same instance is returned on every call until it is disposed. You cannot directly dispose a shared scheduler; it will be replaced by a new one on the next call.
+
+### `Schedulers.immediate()`
+
+```java
+public static Scheduler immediate()
+```
+
+Executes tasks on the calling thread immediately, without any asynchronous scheduling. Tasks run synchronously on whichever thread called `schedule`. Useful as a no-op scheduler when an API requires one but thread-switching is not desired.
+
+### `Schedulers.single()`
+
+```java
+public static Scheduler single()
+```
+
+Returns the shared single-threaded scheduler, optimized for low-latency non-blocking tasks. Reuses the same backing thread for all submitted tasks. This scheduler detects and rejects blocking Reactor APIs.
+
+### `Schedulers.parallel()`
+
+```java
+public static Scheduler parallel()
+```
+
+Returns the shared parallel scheduler: a fixed pool of `N` single-threaded workers where `N` defaults to `Runtime.getRuntime().availableProcessors()`. Suited for CPU-bound, non-blocking computation. This scheduler detects and rejects blocking Reactor APIs.
+
+### `Schedulers.boundedElastic()`
+
+```java
+public static Scheduler boundedElastic()
+```
+
+Returns the shared bounded-elastic scheduler. Dynamically creates workers up to a configurable thread cap (default: `10 × CPU cores`). Each worker can also queue up to a configurable number of tasks (default: 100 000 per thread). Idle threads are evicted after 60 seconds. This is the recommended choice for wrapping blocking I/O.
+
+<Tip>
+On Java 21+, set the system property `reactor.schedulers.defaultBoundedElasticOnVirtualThreads=true` to have `boundedElastic()` use virtual threads instead of platform threads.
+</Tip>
+
+---
+
+## New instance factories
+
+Factories prefixed with `new` return **fresh, exclusive** instances each time they are called. The caller is responsible for disposing them when they are no longer needed.
+
+### `Schedulers.newSingle(String name)`
+
+```java
+public static Scheduler newSingle(String name)
+```
+
+Creates a new single-threaded scheduler. The thread name is prefixed with `name`. The backing thread is a daemon thread by default.
+
+```java
+Scheduler s = Schedulers.newSingle("my-single");
+// ... use s
+s.dispose();
+```
+
+### `Schedulers.newParallel(String name)`
+
+```java
+public static Scheduler newParallel(String name)
+```
+
+Creates a new parallel scheduler with the default parallelism (`DEFAULT_POOL_SIZE`). Thread names are prefixed with `name`.
+
+### `Schedulers.newParallel(String name, int parallelism)`
+
+```java
+public static Scheduler newParallel(String name, int parallelism)
+```
+
+Creates a new parallel scheduler with `parallelism` worker threads.
+
+```java
+Scheduler pool = Schedulers.newParallel("cpu", 4);
+flux.publishOn(pool)
+    .map(this::cpuIntensiveWork)
+    .subscribe();
+```
+
+### `Schedulers.newBoundedElastic(int threadCap, int queuedTaskCap, String name)`
+
+```java
+public static Scheduler newBoundedElastic(int threadCap, int queuedTaskCap, String name)
+```
+
+Creates a new bounded-elastic scheduler with an explicit thread cap and per-thread task queue cap. Idle threads are evicted after the default TTL of 60 seconds. Thread names are prefixed with `name`.
+
+| Parameter | Description |
+|---|---|
+| `threadCap` | Maximum number of threads to create concurrently. |
+| `queuedTaskCap` | Maximum tasks to enqueue per thread. Use `Integer.MAX_VALUE` for unbounded. |
+| `name` | Thread name prefix. |
+
+```java
+Scheduler io = Schedulers.newBoundedElastic(50, 10_000, "io-pool");
+mono.subscribeOn(io).subscribe();
+```
+
+---
+
+## Executor-based factories
+
+### `Schedulers.fromExecutorService(ExecutorService)`
+
+```java
+public static Scheduler fromExecutorService(ExecutorService executorService)
+```
+
+Wraps an existing `ExecutorService` in a `Scheduler`. Useful for integrating with existing thread pool management.
+
+### `Schedulers.fromExecutorService(ExecutorService, String)`
+
+```java
+public static Scheduler fromExecutorService(ExecutorService executorService, String executorName)
+```
+
+Same as above, but with an explicit name used for metrics and diagnostics.
+
+### `Schedulers.fromExecutor(Executor)`
+
+```java
+public static Scheduler fromExecutor(Executor executor)
+```
+
+Wraps an `Executor` in a `Scheduler`. Tasks submitted via workers are not guaranteed to run in FIFO order. If FIFO ordering is needed, use `fromExecutor(executor, true)` (trampolining mode).
+
+```java
+ExecutorService myPool = Executors.newFixedThreadPool(8);
+Scheduler s = Schedulers.fromExecutorService(myPool, "my-pool");
+```
+
+---
+
+## `Scheduler` interface
+
+`Scheduler` extends `Disposable` and represents an asynchronous execution boundary.
+
+### Scheduling methods
+
+| Method | Description |
+|---|---|
+| `Disposable schedule(Runnable task)` | Schedules `task` for immediate execution. Returns a `Disposable` to cancel it. Throws `RejectedExecutionException` if the scheduler is disposed. |
+| `default Disposable schedule(Runnable task, long delay, TimeUnit unit)` | Schedules `task` after the given delay. Default implementation throws `RejectedExecutionException` (schedulers not capable of delays). |
+| `default Disposable schedulePeriodically(Runnable task, long initialDelay, long period, TimeUnit unit)` | Schedules `task` to run at a fixed rate: first after `initialDelay`, then every `period`. Default implementation throws `RejectedExecutionException`. |
+
+```java
+Scheduler s = Schedulers.newSingle("demo");
+
+// fire and forget
+Disposable d1 = s.schedule(() -> System.out.println("now"));
+
+// delayed
+Disposable d2 = s.schedule(() -> System.out.println("later"), 500, TimeUnit.MILLISECONDS);
+
+// periodic
+Disposable d3 = s.schedulePeriodically(
+    () -> System.out.println("tick"),
+    0, 1, TimeUnit.SECONDS
+);
+
+// cancel when done
+d3.dispose();
+s.dispose();
+```
+
+### Lifecycle methods
+
+| Method | Description |
+|---|---|
+| `default void init()` | Prepares the scheduler for use. Called automatically by all factory methods. Throws if called after `dispose()`. |
+| `default void dispose()` | Releases all resources and rejects new tasks. Thread-safe; ignored by shared instances. |
+| `default Mono<Void> disposeGracefully()` | Lazy variant of `dispose()` that waits for in-flight tasks. Apply a timeout to the returned `Mono`. |
+
+### Time method
+
+| Method | Description |
+|---|---|
+| `default long now(TimeUnit unit)` | Returns the "current time" as understood by this scheduler. Uses `System.currentTimeMillis()` for millisecond-or-coarser units, and `System.nanoTime()` otherwise. |
+
+---
+
+## `Scheduler.Worker` interface
+
+`Worker` represents a single sequential execution context within a `Scheduler`. Obtain one via `scheduler.createWorker()`. Workers must be disposed when done to release resources.
+
+```java
+Scheduler.Worker worker = Schedulers.parallel().createWorker();
+try {
+    worker.schedule(() -> System.out.println("task 1"));
+    worker.schedule(() -> System.out.println("task 2")); // runs after task 1 on same thread
+} finally {
+    worker.dispose();
+}
+```
+
+| Method | Description |
+|---|---|
+| `Disposable schedule(Runnable task)` | Schedules `task` immediately on this worker. |
+| `default Disposable schedule(Runnable task, long delay, TimeUnit unit)` | Schedules `task` after `delay`. Default throws `RejectedExecutionException`. |
+| `default Disposable schedulePeriodically(Runnable task, long initialDelay, long period, TimeUnit unit)` | Schedules `task` at a fixed rate. Default throws `RejectedExecutionException`. |
+| `void dispose()` (inherited from `Disposable`) | Disposes this worker; pending tasks may or may not be cancelled depending on the implementation. |
+
+---
+
+## System properties
+
+The default shared schedulers can be tuned before the JVM starts (or before the first scheduler access) using system properties.
+
+| Property | Default | Description |
+|---|---|---|
+| `reactor.schedulers.defaultPoolSize` | `availableProcessors` | Thread count for `parallel()` and `single()`. |
+| `reactor.schedulers.defaultBoundedElasticSize` | `10 × availableProcessors` | Thread cap for `boundedElastic()`. |
+| `reactor.schedulers.defaultBoundedElasticQueueSize` | `100000` | Per-thread task queue cap for `boundedElastic()`. |
+| `reactor.schedulers.defaultBoundedElasticOnVirtualThreads` | `false` | When `true` on JDK 21+, `boundedElastic()` runs tasks on virtual threads. |
+
+```java
+// Read the resolved constant at runtime
+int poolSize = Schedulers.DEFAULT_POOL_SIZE;
+int elasticSize = Schedulers.DEFAULT_BOUNDED_ELASTIC_SIZE;
+int elasticQueue = Schedulers.DEFAULT_BOUNDED_ELASTIC_QUEUESIZE;
+```
+
+<Note>
+System properties are read once at class-loading time and stored as `public static final` constants on `Schedulers`. Setting them after the class is loaded has no effect.
+</Note>

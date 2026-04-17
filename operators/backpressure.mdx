@@ -1,0 +1,209 @@
+---
+title: "Backpressure and overflow handling strategies in Reactor"
+description: "Understand Reactive Streams demand signaling, cold vs. hot publishers, and how to handle overflow using Reactor's onBackpressure operators and limitRate."
+---
+
+Backpressure is the mechanism by which a downstream subscriber signals to an upstream publisher how many elements it is ready to receive. Without backpressure, a fast producer can overwhelm a slow consumer, causing unbounded memory growth and ultimately an `OutOfMemoryError`. Project Reactor implements the Reactive Streams specification, which makes backpressure a first-class citizen of every pipeline.
+
+## How demand signaling works
+
+When a subscriber calls `subscribe()`, it receives a `Subscription`. The subscriber then calls `Subscription.request(n)` to signal that it is ready to handle up to `n` elements. The publisher will emit **at most** `n` items in response. This pull-based demand model forms the backpressure contract:
+
+```
+Subscriber                     Publisher
+    |                              |
+    |---subscribe()--------------->|
+    |<--onSubscribe(subscription)--|
+    |---request(3)---------------->|
+    |<--onNext(item1)-------------|
+    |<--onNext(item2)-------------|
+    |<--onNext(item3)-------------|
+    |---request(10)--------------->|
+    |<--onNext(item4)-------------|
+    ...
+```
+
+Most Reactor operators maintain bounded internal queues (typically sized at 256 or `Queues.SMALL_BUFFER_SIZE = 256`) and propagate demand to upstream using this protocol transparently. When you chain operators, each layer participates in demand signaling automatically.
+
+## Cold vs. hot publishers
+
+How a publisher responds to backpressure depends heavily on whether it is *cold* or *hot*:
+
+<CardGroup cols={2}>
+  <Card title="Cold publishers" icon="snowflake">
+    Start producing data from scratch for each subscriber. The producer rate is naturally controlled by how fast the subscriber requests. Most factory methods (`Flux.fromIterable`, `Flux.range`, `Flux.generate`) create cold publishers.
+
+    ```java
+    // Cold: each subscriber gets all 1000 elements
+    // at whatever rate they request
+    Flux<Integer> cold = Flux.range(1, 1000);
+    ```
+  </Card>
+  <Card title="Hot publishers" icon="fire">
+    Emit data regardless of whether anyone is subscribed or requesting. Subscribers joining late miss earlier items. Sources like `Flux.interval`, message queues, and UI events are hot. Backpressure must be handled explicitly.
+
+    ```java
+    // Hot: ticks fire at wall-clock time regardless of demand
+    Flux<Long> hot = Flux.interval(Duration.ofMillis(100));
+    ```
+  </Card>
+</CardGroup>
+
+<Note>
+When a hot publisher emits faster than a subscriber requests, the excess items need to go somewhere. The `onBackpressure*` operators described below determine what happens to those items.
+</Note>
+
+## Fast producer / slow consumer: a concrete example
+
+Consider a sensor that emits temperature readings every millisecond, but your downstream writes each reading to a database — an operation that takes 10 ms:
+
+```java
+Flux<SensorReading> sensor = Flux.interval(Duration.ofMillis(1))
+    .map(tick -> readSensor());          // fast: 1000 items/sec
+
+sensor
+    .onBackpressureBuffer(500)           // buffer up to 500 items
+    .flatMap(reading -> db.insert(reading), 1)  // concurrency = 1, ~100/sec
+    .subscribe(
+        ok  -> log.debug("Saved"),
+        err -> log.error("Failed: {}", err.getMessage())
+    );
+// Without onBackpressureBuffer, the pipeline would throw
+// IllegalStateException when internal queues fill up
+```
+
+Without the `onBackpressureBuffer`, the pipeline would overflow because the sensor produces 10× more items than the database can consume.
+
+## `onBackpressureBuffer`
+
+`onBackpressureBuffer()` adds an unbounded (or bounded) buffer between the upstream and downstream. Items that cannot be delivered immediately are held in the buffer until the subscriber requests them.
+
+```java
+// Unbounded — WARNING: can cause OutOfMemoryError
+Flux<Event> buffered = events.onBackpressureBuffer();
+
+// Bounded: buffer up to 256 items; error when buffer is full
+Flux<Event> bounded = events.onBackpressureBuffer(256);
+
+// Bounded with custom overflow action
+Flux<Event> withDrop = events.onBackpressureBuffer(
+    256,
+    dropped -> log.warn("Dropped event: {}", dropped),
+    BufferOverflowStrategy.DROP_OLDEST
+);
+```
+
+<Warning>
+The no-argument `onBackpressureBuffer()` creates an **unbounded** buffer. Under sustained overflow, this will eventually exhaust heap memory. Always prefer a bounded overload in production code.
+</Warning>
+
+## `onBackpressureDrop`
+
+`onBackpressureDrop()` silently discards items that arrive while the downstream is not ready. No buffer is allocated. Useful when losing some data is acceptable (e.g. sensor readings, UI events).
+
+```java
+// Drop items the subscriber can't keep up with
+Flux<Event> droppable = events
+    .onBackpressureDrop();
+
+// With a callback to observe what was dropped
+Flux<Event> observed = events
+    .onBackpressureDrop(dropped ->
+        droppedCounter.incrementAndGet()
+    );
+```
+
+## `onBackpressureLatest`
+
+`onBackpressureLatest()` keeps only the **most recently emitted** item while the downstream is not ready. Every time the downstream requests the next item, it receives the latest one available at that moment. Older items are discarded.
+
+```java
+// Always deliver the freshest value to the subscriber
+Flux<StockPrice> latestPrice = priceStream
+    .onBackpressureLatest();
+```
+
+This is the reactive equivalent of a single-slot buffer that is always overwritten by the newest value — ideal for real-time dashboards where only the current state matters.
+
+## `onBackpressureError`
+
+`onBackpressureError()` propagates an `IllegalStateException` (overflow error) to the downstream when the upstream emits faster than requested. Use this to make overflow visible and fail fast rather than silently.
+
+```java
+Flux<Event> strict = events
+    .onBackpressureError();
+// Terminates with IllegalStateException on overflow
+```
+
+<Tip>
+`onBackpressureError()` is useful in test environments or when you want overflow to be an explicit application error that triggers an alert, rather than being silently buffered or dropped.
+</Tip>
+
+## Summary of backpressure operators
+
+<CardGroup cols={2}>
+  <Card title="onBackpressureBuffer()" icon="database">
+    Hold excess items in a buffer (unbounded or bounded). The subscriber receives them in order when it catches up. Risk: `OutOfMemoryError` if unbounded.
+  </Card>
+  <Card title="onBackpressureDrop()" icon="trash">
+    Discard items the subscriber cannot accept right now. No memory overhead. Risk: data loss.
+  </Card>
+  <Card title="onBackpressureLatest()" icon="eye">
+    Keep only the newest item; older pending items are overwritten. No memory overhead beyond one slot. Risk: most items are never delivered.
+  </Card>
+  <Card title="onBackpressureError()" icon="triangle-exclamation">
+    Fail the sequence immediately on overflow. Makes overflow visible as an application error. Risk: sequence termination.
+  </Card>
+</CardGroup>
+
+## Controlling upstream demand with `limitRate`
+
+`limitRate(n)` instructs the pipeline to request items from the upstream in batches of `n` rather than passing raw downstream demand upstream. This is useful to reduce the frequency of `request()` calls and to prevent a subscriber requesting `Long.MAX_VALUE` from flooding the upstream.
+
+```java
+// Request items from the DB in pages of 100
+Flux<Row> rows = db.streamAll()
+    .limitRate(100);
+```
+
+The two-argument form `limitRate(highTide, lowTide)` enables a "low watermark" replenishment strategy: the upstream is initially requested `highTide` items, and subsequent refill requests are made for `lowTide` items once 75% of the previous batch has been consumed.
+
+```java
+// Initial request of 256, refill with 64 when 75% consumed
+Flux<Event> tuned = source.limitRate(256, 64);
+```
+
+## `FluxSink.OverflowStrategy` for programmatic sources
+
+When building a `Flux` with `Flux.create()`, you choose the backpressure strategy at creation time by passing a `FluxSink.OverflowStrategy`:
+
+```java
+Flux<String> messages = Flux.create(
+    sink -> {
+        messageQueue.addListener(msg -> sink.next(msg));
+        sink.onDispose(() -> messageQueue.removeAllListeners());
+    },
+    FluxSink.OverflowStrategy.LATEST  // keep only the freshest message
+);
+```
+
+| Strategy | Behaviour |
+|---|---|
+| `BUFFER` (default) | Buffer all items. Unbounded — risk `OutOfMemoryError`. |
+| `DROP` | Discard items when downstream is not ready. |
+| `LATEST` | Replace the pending item with the newest one. |
+| `ERROR` | Signal `IllegalStateException` on overflow. |
+| `IGNORE` | No backpressure at all; downstream queues may overflow. |
+
+## Internal queue sizes in Reactor operators
+
+Most Reactor operators (e.g. `flatMap`, `merge`, `publishOn`) maintain internal queues to absorb the difference between upstream production speed and downstream consumption speed. These queues are **bounded** — typically sized at `Queues.SMALL_BUFFER_SIZE` (256) — and will overflow if the backpressure contract is not respected by the upstream. Understanding this prevents surprising `IllegalStateException: Queue is full` errors when wiring together operators that bridge non-backpressure-aware sources.
+
+```java
+// publishOn buffers items in a bounded queue as it shifts threads
+Flux<String> async = source
+    .publishOn(Schedulers.boundedElastic(), 256)  // prefetch = 256
+    .map(String::toLowerCase);
+```
+
+When in doubt, add an explicit `onBackpressureBuffer` or `onBackpressureDrop` immediately after any hot or non-backpressure-aware source, before any operators that assume the contract is honoured.
